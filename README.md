@@ -6,15 +6,18 @@ own official tracking surface, the same pages their websites use.
 
 ## Coverage
 
-| Support | Carriers |
-|---|---|
-| `api` (automatic fetch) | CJ대한통운, 우체국택배, 한진택배, 롯데택배, 로젠택배 |
-| `url` (official tracking page) | DHL, FedEx, UPS, USPS |
-| `planned` | 편의점택배, 대신택배, 쿠팡로지스틱스, 우체국 EMS, 롯데글로벌, 야마토운수, 사가와 급편, Cainiao, TNT, UPU EMS |
+Automatic fetch (`api`) is implemented for all carriers below.
 
-`api` means Track Anything fetches and parses the carrier response.
-`url` means it returns the carrier's official tracking page URL.
-`planned` means the carrier is registered but not implemented yet.
+| Region | Carriers |
+|---|---|
+| Korea | CJ대한통운, 우체국택배, 한진택배, 롯데택배, 로젠택배, 편의점택배 (CVSnet), 대신택배, 쿠팡로지스틱스, 우체국 EMS, 롯데글로벌 |
+| Global | DHL, FedEx, UPS, USPS, 야마토운수, 사가와 급편, Cainiao, TNT, UPU EMS |
+
+DHL, FedEx, and USPS use their official developer APIs.
+They need your own free developer credentials in environment variables:
+`DHL_API_KEY`, `FEDEX_CLIENT_ID` + `FEDEX_CLIENT_SECRET`,
+and `USPS_CLIENT_ID` + `USPS_CLIENT_SECRET`.
+Every other carrier above needs no key.
 
 Carrier pages can change or rate-limit automated calls.
 Use it gently, for parcels you are allowed to look up.
@@ -76,7 +79,7 @@ Example MCP client config for a local clone:
 2. Add a `CarrierSpec` with an id, a number validator, and a tracking URL.
 3. Add an adapter that fetches the official surface and parses events.
 4. Add fixture tests with a captured response shape.
-5. Move the carrier from `planned` to `url` or `api` in the registry.
+5. Register the adapter in `track_anything/carriers/__init__.py`.
 
 ## Development
 

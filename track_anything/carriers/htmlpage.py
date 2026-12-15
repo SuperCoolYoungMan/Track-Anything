@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
+_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
 
 @dataclass
 class Table:
     attrs: dict[str, str]
     rows: list[list[str]] = field(default_factory=list)
+    ancestor_ids: frozenset[str] = frozenset()
+    ancestor_classes: frozenset[str] = frozenset()
 
 
 class _TableParser(HTMLParser):
@@ -17,13 +21,22 @@ class _TableParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.tables: list[Table] = []
         self._stack: list[Table] = []
+        self._elements: list[tuple[str, dict[str, str]]] = []
         self._row: list[str] | None = None
         self._cell_parts: list[str] | None = None
         self._cell_tag: str | None = None
 
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        return
+
     def handle_starttag(self, tag: str, attrs) -> None:
+        attr = {str(k).lower(): str(v or "") for k, v in attrs}
         if tag == "table":
-            table = Table(attrs={str(k).lower(): str(v or "") for k, v in attrs})
+            ancestor_ids = frozenset(a["id"] for _, a in self._elements if a.get("id"))
+            ancestor_classes = frozenset(
+                token for _, a in self._elements for token in a.get("class", "").split()
+            )
+            table = Table(attrs=attr, ancestor_ids=ancestor_ids, ancestor_classes=ancestor_classes)
             self.tables.append(table)
             self._stack.append(table)
         elif tag == "tr" and self._stack:
@@ -32,6 +45,8 @@ class _TableParser(HTMLParser):
         elif tag in ("td", "th") and self._row is not None:
             self._cell_parts = []
             self._cell_tag = tag
+        if tag not in _VOID_TAGS:
+            self._elements.append((tag, attr))
 
     def handle_data(self, data: str) -> None:
         if self._cell_parts is not None:
@@ -49,6 +64,10 @@ class _TableParser(HTMLParser):
             self._stack.pop()
             self._row = None
             self._cell_parts = None
+        for index in range(len(self._elements) - 1, -1, -1):
+            if self._elements[index][0] == tag:
+                del self._elements[index:]
+                break
 
 
 def parse_tables(html: str) -> list[Table]:
@@ -62,6 +81,21 @@ def find_table(tables: list[Table], table_id: str) -> Table | None:
         if table.attrs.get("id") == table_id:
             return table
     return None
+
+
+def find_table_by_class(tables: list[Table], class_name: str) -> Table | None:
+    for table in tables:
+        if class_name in table.attrs.get("class", "").split():
+            return table
+    return None
+
+
+def tables_in_ancestor_id(tables: list[Table], element_id: str) -> list[Table]:
+    return [t for t in tables if element_id in t.ancestor_ids or t.attrs.get("id") == element_id]
+
+
+def tables_in_ancestor_class(tables: list[Table], class_name: str) -> list[Table]:
+    return [t for t in tables if class_name in t.ancestor_classes]
 
 
 def clean_status_prefix(status: str) -> str:

@@ -4,17 +4,45 @@ from __future__ import annotations
 
 from ..http import HttpClient
 from ..models import Carrier, ProviderError
-from .base import CarrierSpec, UrlOnlyAdapter, digits_in, digits_range, regex
+from .cainiao import CainiaoAdapter
+from .cainiao import SPEC as CAINIAO_SPEC
+from .base import CarrierSpec, UrlOnlyAdapter
 from .cj import CJLogisticsAdapter
 from .cj import SPEC as CJ_SPEC
+from .coupangls import CoupangLSAdapter
+from .coupangls import SPEC as COUPANG_SPEC
+from .cvsnet import CVSnetAdapter
+from .cvsnet import SPEC as CVSNET_SPEC
+from .daesin import DaesinAdapter
+from .daesin import SPEC as DAESIN_SPEC
+from .dhl import DHLAdapter
+from .dhl import SPEC as DHL_SPEC
 from .epost import EpostAdapter
 from .epost import SPEC as EPOST_SPEC
+from .epost_ems import EpostEmsAdapter
+from .epost_ems import SPEC as EPOST_EMS_SPEC
+from .fedex import FedExAdapter
+from .fedex import SPEC as FEDEX_SPEC
 from .hanjin import HanjinAdapter
 from .hanjin import SPEC as HANJIN_SPEC
 from .logen import LogenAdapter
 from .logen import SPEC as LOGEN_SPEC
 from .lotte import LotteAdapter
 from .lotte import SPEC as LOTTE_SPEC
+from .lotte_global import LotteGlobalAdapter
+from .lotte_global import SPEC as LOTTE_GLOBAL_SPEC
+from .sagawa import SagawaAdapter
+from .sagawa import SPEC as SAGAWA_SPEC
+from .tnt import TNTAdapter
+from .tnt import SPEC as TNT_SPEC
+from .upu_ems import SPEC as UPU_EMS_SPEC
+from .upu_ems import UpuEmsAdapter
+from .ups import SPEC as UPS_SPEC
+from .ups import UPSAdapter
+from .usps import SPEC as USPS_SPEC
+from .usps import USPSAdapter
+from .yamato import SPEC as YAMATO_SPEC
+from .yamato import YamatoAdapter
 
 _ADAPTERS = {
     CJ_SPEC.id: CJLogisticsAdapter,
@@ -22,59 +50,21 @@ _ADAPTERS = {
     HANJIN_SPEC.id: HanjinAdapter,
     LOTTE_SPEC.id: LotteAdapter,
     LOGEN_SPEC.id: LogenAdapter,
+    CVSNET_SPEC.id: CVSnetAdapter,
+    DAESIN_SPEC.id: DaesinAdapter,
+    COUPANG_SPEC.id: CoupangLSAdapter,
+    EPOST_EMS_SPEC.id: EpostEmsAdapter,
+    LOTTE_GLOBAL_SPEC.id: LotteGlobalAdapter,
+    DHL_SPEC.id: DHLAdapter,
+    FEDEX_SPEC.id: FedExAdapter,
+    UPS_SPEC.id: UPSAdapter,
+    USPS_SPEC.id: USPSAdapter,
+    YAMATO_SPEC.id: YamatoAdapter,
+    SAGAWA_SPEC.id: SagawaAdapter,
+    CAINIAO_SPEC.id: CainiaoAdapter,
+    TNT_SPEC.id: TNTAdapter,
+    UPU_EMS_SPEC.id: UpuEmsAdapter,
 }
-
-_URL_SPECS = (
-    CarrierSpec(
-        id="de.dhl",
-        name="DHL",
-        country="DE",
-        support="url",
-        tracking_url_template="https://www.dhl.com/kr-ko/home/tracking/tracking-parcel.html?submit=1&tracking-id={tracking_number}",
-        international=True,
-        validator=digits_in(10, 11),
-    ),
-    CarrierSpec(
-        id="us.fedex",
-        name="FedEx",
-        country="US",
-        support="url",
-        tracking_url_template="https://www.fedex.com/fedextrack/?trknbr={tracking_number}",
-        international=True,
-        validator=digits_in(12, 15, 20, 22),
-    ),
-    CarrierSpec(
-        id="us.ups",
-        name="UPS",
-        country="US",
-        support="url",
-        tracking_url_template="https://www.ups.com/track?tracknum={tracking_number}",
-        international=True,
-        validator=regex(r"[1][Zz][0-9A-Za-z]{16}"),
-    ),
-    CarrierSpec(
-        id="us.usps",
-        name="USPS",
-        country="US",
-        support="url",
-        tracking_url_template="https://tools.usps.com/go/TrackConfirmAction?tLabels={tracking_number}",
-        international=True,
-        validator=digits_in(13, 20, 22),
-    ),
-)
-
-_PLANNED_SPECS = (
-    CarrierSpec(id="kr.cvsnet", name="편의점택배", country="KR"),
-    CarrierSpec(id="kr.daesin", name="대신택배", country="KR"),
-    CarrierSpec(id="kr.coupangls", name="쿠팡로지스틱스", country="KR"),
-    CarrierSpec(id="kr.epost.ems", name="우체국 EMS", country="KR", international=True),
-    CarrierSpec(id="kr.lotte.global", name="롯데글로벌", country="KR", international=True),
-    CarrierSpec(id="jp.yamato", name="야마토운수", country="JP", international=True),
-    CarrierSpec(id="jp.sagawa", name="사가와 급편", country="JP", international=True),
-    CarrierSpec(id="cn.cainiao.global", name="Cainiao", country="CN", international=True),
-    CarrierSpec(id="nl.tnt", name="TNT", country="NL", international=True),
-    CarrierSpec(id="un.upu.ems", name="UPU EMS", country=None, international=True),
-)
 
 SPECS: tuple[CarrierSpec, ...] = (
     CJ_SPEC,
@@ -82,8 +72,20 @@ SPECS: tuple[CarrierSpec, ...] = (
     HANJIN_SPEC,
     LOTTE_SPEC,
     LOGEN_SPEC,
-    *_URL_SPECS,
-    *_PLANNED_SPECS,
+    CVSNET_SPEC,
+    DAESIN_SPEC,
+    COUPANG_SPEC,
+    EPOST_EMS_SPEC,
+    LOTTE_GLOBAL_SPEC,
+    DHL_SPEC,
+    FEDEX_SPEC,
+    UPS_SPEC,
+    USPS_SPEC,
+    YAMATO_SPEC,
+    SAGAWA_SPEC,
+    CAINIAO_SPEC,
+    TNT_SPEC,
+    UPU_EMS_SPEC,
 )
 
 _BY_ID = {spec.id: spec for spec in SPECS}
@@ -103,10 +105,34 @@ _ALIASES = {
     "logen": "kr.logen",
     "로젠": "kr.logen",
     "로젠택배": "kr.logen",
+    "cvsnet": "kr.cvsnet",
+    "gs25": "kr.cvsnet",
+    "편의점택배": "kr.cvsnet",
+    "daesin": "kr.daesin",
+    "대신": "kr.daesin",
+    "대신택배": "kr.daesin",
+    "coupangls": "kr.coupangls",
+    "coupang": "kr.coupangls",
+    "쿠팡": "kr.coupangls",
+    "쿠팡로지스틱스": "kr.coupangls",
+    "ems": "kr.epost.ems",
+    "우체국ems": "kr.epost.ems",
+    "lotteglobal": "kr.lotte.global",
+    "롯데글로벌": "kr.lotte.global",
     "dhl": "de.dhl",
     "fedex": "us.fedex",
     "ups": "us.ups",
     "usps": "us.usps",
+    "yamato": "jp.yamato",
+    "야마토": "jp.yamato",
+    "야마토운수": "jp.yamato",
+    "sagawa": "jp.sagawa",
+    "사가와": "jp.sagawa",
+    "cainiao": "cn.cainiao.global",
+    "차이냐오": "cn.cainiao.global",
+    "tnt": "nl.tnt",
+    "upu": "un.upu.ems",
+    "upuems": "un.upu.ems",
 }
 
 

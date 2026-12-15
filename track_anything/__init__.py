@@ -4,7 +4,7 @@ from .carriers import list_carriers
 from .models import Carrier, ProviderError, TrackEvent, TrackingResult
 from .service import TrackingService
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Carrier",

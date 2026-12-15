@@ -91,6 +91,8 @@ class HttpClient:
             raise ProviderError(_error_detail(exc.code, exc.read())) from None
         except URLError as exc:
             raise ProviderError(f"network error: {exc.reason}") from None
+        except (TimeoutError, OSError) as exc:
+            raise ProviderError(f"network error: {exc}") from None
         return HttpResponse(status=int(status or 200), headers=header_map, body=body)
 
     def request_json(self, method: str, url: str, **kwargs: Any) -> Any:

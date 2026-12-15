@@ -1,6 +1,9 @@
 import json
 
+import pytest
+
 from track_anything import cli
+from track_anything.models import ProviderError
 from track_anything.service import TrackingService
 
 
@@ -11,12 +14,12 @@ def test_detect_13_digits_prefers_epost():
     assert "us.usps" in ids
 
 
-def test_track_url_only_carrier():
+def test_fedex_without_credentials_raises(monkeypatch):
+    monkeypatch.delenv("FEDEX_CLIENT_ID", raising=False)
+    monkeypatch.delenv("FEDEX_CLIENT_SECRET", raising=False)
     service = TrackingService()
-    result = service.track("123456789012", carrier_id="us.fedex")
-    assert result.status == "unknown"
-    assert result.events == []
-    assert result.tracking_url is not None and "fedex.com" in result.tracking_url
+    with pytest.raises(ProviderError, match="FEDEX_CLIENT_ID"):
+        service.track("123456789012", carrier_id="us.fedex")
 
 
 def test_cj_auto_track_with_fake_opener(fake_opener_factory):
@@ -43,8 +46,9 @@ def test_cli_carriers_json(capsys):
     data = json.loads(capsys.readouterr().out)
     by_id = {c["id"]: c for c in data}
     assert by_id["kr.cjlogistics"]["support"] == "api"
-    assert by_id["de.dhl"]["support"] == "url"
-    assert by_id["jp.yamato"]["support"] == "planned"
+    assert by_id["de.dhl"]["support"] == "api"
+    assert by_id["jp.yamato"]["support"] == "api"
+    assert len(data) == 19
 
 
 def test_cli_url(capsys):
@@ -52,8 +56,8 @@ def test_cli_url(capsys):
     assert capsys.readouterr().out.strip().startswith("https://www.fedex.com/")
 
 
-def test_cli_track_url_only_json(capsys):
-    assert cli.main(["track", "123456789012", "--carrier", "fedex", "--json"]) == 0
-    data = json.loads(capsys.readouterr().out)
-    assert data["carrier_id"] == "us.fedex"
-    assert data["status"] == "unknown"
+def test_cli_track_fedex_no_key_returns_2(capsys, monkeypatch):
+    monkeypatch.delenv("FEDEX_CLIENT_ID", raising=False)
+    monkeypatch.delenv("FEDEX_CLIENT_SECRET", raising=False)
+    assert cli.main(["track", "123456789012", "--carrier", "fedex"]) == 2
+    assert "FEDEX_CLIENT_ID" in capsys.readouterr().err

@@ -4,10 +4,10 @@ import pytest
 
 
 class FakeResponse:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, headers=None) -> None:
         self._body = body
         self.status = 200
-        self.headers = {}
+        self.headers = headers or {}
 
     def __enter__(self):
         return self
@@ -27,13 +27,16 @@ class FakeOpener:
     def __call__(self, request, timeout=None):
         self.requests.append(request)
         payload = self.handler(request)
+        headers = {}
+        if isinstance(payload, tuple):
+            payload, headers = payload
         if isinstance(payload, bytes):
             body = payload
         elif isinstance(payload, str):
             body = payload.encode("utf-8")
         else:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return FakeResponse(body)
+        return FakeResponse(body, headers=headers)
 
 
 @pytest.fixture

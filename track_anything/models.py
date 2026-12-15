@@ -16,15 +16,15 @@ def normalize_status(raw: str | None) -> str:
     text = str(raw).lower()
     if "incomplete" in text:
         return "unknown"
-    if any(k in text for k in ("배송완료", "배달완료", "배송 완료", "delivered", "completed")):
+    if any(k in text for k in ("배송완료", "배달완료", "배달 완료", "배송 완료", "配達完了", "delivered", "completed")):
         return "delivered"
-    if any(k in text for k in ("배송출발", "배달출발", "배송 시작", "out_for_delivery", "out for delivery", "out for delivery:")):
+    if any(k in text for k in ("배송출발", "배달출발", "배달준비", "배달 준비중", "배달 준비 중", "배송 시작", "配達中", "out_for_delivery", "out for delivery")):
         return "out_for_delivery"
     if any(k in text for k in ("보류", "반송", "취소", "exception", "returned", "cancel")):
         return "exception"
-    if any(k in text for k in ("집하", "집화", "접수", "picked", "collected", "인수")):
+    if any(k in text for k in ("집하", "집화", "접수", "picked", "collected", "인수", "荷物受付", "label created")):
         return "picked_up"
-    if any(k in text for k in ("배송중", "배송 중", "이동중", "도착", "출고", "입고", "in_transit", "in transit", "transit", "shipped", "departed", "arrived")):
+    if any(k in text for k in ("배송중", "배송 중", "발송", "이동중", "도착", "출고", "입고", "출발", "輸送中", "発送済み", "in_transit", "in transit", "transit", "shipped", "departed", "arrived", "processed", "customs")):
         return "in_transit"
     return "unknown"
 
