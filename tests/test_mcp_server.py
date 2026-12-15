@@ -25,4 +25,4 @@ def test_mcp_tools_registered():
     server = build_server()
     tools = asyncio.run(_list_tools(server))
     names = {tool.name for tool in tools}
-    assert {"list_carriers", "recommend_carrier", "track_parcel", "track_parcels"} <= names
+    assert {"list_carriers", "detect_carrier", "tracking_url", "track_parcel", "track_parcels"} <= names

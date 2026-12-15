@@ -1,48 +1,46 @@
 # Track Anything
 
-Parcel tracking for humans, Python code, and MCP agents.
-One normalized interface over multiple tracking providers.
+Direct parcel tracking for humans, Python code, and MCP agents.
+No aggregator providers. Each carrier adapter talks to that carrier's
+own official tracking surface, the same pages their websites use.
 
-## Providers
+## Coverage
 
-| Provider | Scope | Key | Cost |
-|---|---|---|---|
-| SweetTracker | Korean couriers | `SWEETTRACKER_API_KEY` | Free key after application, daily limit per key |
-| TrackingMore | Global carriers | `TRACKINGMORE_API_KEY` | API access needs a paid plan |
-| Mock | Demo only | none | Free, fake deterministic data |
+| Support | Carriers |
+|---|---|
+| `api` (automatic fetch) | CJ대한통운, 우체국택배, 한진택배, 롯데택배, 로젠택배 |
+| `url` (official tracking page) | DHL, FedEx, UPS, USPS |
+| `planned` | 편의점택배, 대신택배, 쿠팡로지스틱스, 우체국 EMS, 롯데글로벌, 야마토운수, 사가와 급편, Cainiao, TNT, UPU EMS |
 
-There is no single free API that covers every carrier in the world.
-Track Anything normalizes the providers above behind one interface.
-It does not scrape carrier websites.
+`api` means Track Anything fetches and parses the carrier response.
+`url` means it returns the carrier's official tracking page URL.
+`planned` means the carrier is registered but not implemented yet.
+
+Carrier pages can change or rate-limit automated calls.
+Use it gently, for parcels you are allowed to look up.
 
 ## Quick start
 
 ```bash
 uv sync --extra mcp --extra dev
-uv run track-anything track 123456789012 --provider mock
-uv run track-anything carriers --provider mock
-```
-
-With a SweetTracker key:
-
-```bash
-export SWEETTRACKER_API_KEY="your-key"
 uv run track-anything carriers
-uv run track-anything track 1234567890123
+uv run track-anything track 1234567890 --carrier cj
+uv run track-anything detect 1234567890123
+uv run track-anything url 1Z12345E0205271688 --carrier ups
 ```
 
-When no carrier is given, the SweetTracker provider asks the
-recommendation endpoint first and uses the top candidate.
+Without `--carrier`, automatic tracking only tries carriers whose
+number format matches and that support automatic fetch.
 
 ## Python library
 
 ```python
-from track_anything import TrackingService, get_provider
+from track_anything import TrackingService
 
-service = TrackingService(get_provider("mock"))
-result = service.track("123456789012")
+service = TrackingService()
+result = service.track("1234567890", carrier_id="kr.cjlogistics")
 print(result.status)
-print(result.events[-1].status)
+print(result.events[-1].location)
 ```
 
 ## MCP server
@@ -53,10 +51,11 @@ uv run track-anything-mcp
 
 Tools exposed to MCP clients:
 
-- `list_carriers(provider=None)`
-- `recommend_carrier(tracking_number, provider=None)`
-- `track_parcel(tracking_number, carrier=None, provider=None)`
-- `track_parcels(items, provider=None)`
+- `list_carriers()`
+- `detect_carrier(tracking_number)`
+- `tracking_url(tracking_number, carrier)`
+- `track_parcel(tracking_number, carrier=None)`
+- `track_parcels(items)`
 
 Example MCP client config for a local clone:
 
@@ -65,12 +64,19 @@ Example MCP client config for a local clone:
   "mcpServers": {
     "track-anything": {
       "command": "uv",
-      "args": ["run", "--project", "/absolute/path/to/Track-Anything", "track-anything-mcp"],
-      "env": { "SWEETTRACKER_API_KEY": "your-key" }
+      "args": ["run", "--project", "/absolute/path/to/Track-Anything", "track-anything-mcp"]
     }
   }
 }
 ```
+
+## Adding a carrier
+
+1. Visit the carrier's official tracking page.
+2. Add a `CarrierSpec` with an id, a number validator, and a tracking URL.
+3. Add an adapter that fetches the official surface and parses events.
+4. Add fixture tests with a captured response shape.
+5. Move the carrier from `planned` to `url` or `api` in the registry.
 
 ## Development
 
@@ -78,12 +84,6 @@ Example MCP client config for a local clone:
 uv sync --extra dev --extra mcp
 uv run pytest -q
 ```
-
-## Roadmap
-
-- Delivery Tracker GraphQL provider (`tracker.delivery`)
-- More global providers behind the same interface
-- Webhook-friendly polling helpers
 
 ## License
 

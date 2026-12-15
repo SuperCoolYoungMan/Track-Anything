@@ -1,12 +1,13 @@
-"""High-level tracking service used by the CLI and the MCP server."""
+"""Carrier-direct tracking service used by the CLI and the MCP server."""
 
 from __future__ import annotations
 
 import re
 from typing import Any, Iterable
 
+from .carriers import detect_carriers, find_carrier, get_adapter, list_carriers
+from .http import HttpClient
 from .models import Carrier, ProviderError, TrackingResult
-from .providers import TrackingProvider, get_provider
 
 
 def clean_tracking_number(value: Any) -> str:
@@ -14,50 +15,63 @@ def clean_tracking_number(value: Any) -> str:
 
 
 class TrackingService:
-    def __init__(self, provider: TrackingProvider) -> None:
-        self.provider = provider
+    def __init__(self, client: HttpClient | None = None, opener: Any = None) -> None:
+        self._client = client
+        self._opener = opener
 
     @classmethod
-    def from_env(cls, provider_name: str | None = None, *, opener: Any = None) -> "TrackingService":
-        return cls(get_provider(provider_name, opener=opener))
+    def from_env(cls, opener: Any = None) -> "TrackingService":
+        return cls(opener=opener)
+
+    def _new_client(self) -> HttpClient:
+        if self._client is not None:
+            return self._client
+        return HttpClient(opener=self._opener)
 
     def list_carriers(self) -> list[Carrier]:
-        return self.provider.list_carriers()
+        return list_carriers()
 
-    def detect(self, tracking_number: str) -> list[Carrier]:
-        if not self.provider.supports_detect:
-            raise ProviderError(f"provider {self.provider.name} does not support carrier detection")
-        return self.provider.detect(clean_tracking_number(tracking_number))
+    def detect(self, tracking_number: Any) -> list[Carrier]:
+        number = clean_tracking_number(tracking_number)
+        return [spec.to_carrier() for spec in detect_carriers(number)]
 
-    def recommend_carrier(self, tracking_number: str) -> list[Carrier]:
-        return self.detect(tracking_number)
+    def tracking_url(self, tracking_number: Any, carrier_id: str) -> str | None:
+        spec = find_carrier(carrier_id)
+        return spec.url_for(clean_tracking_number(tracking_number))
 
     def track(self, tracking_number: Any, carrier_id: str | None = None) -> TrackingResult:
         number = clean_tracking_number(tracking_number)
         if not number:
             raise ValueError("tracking_number is empty")
-        carrier = carrier_id
-        if carrier is None and self.provider.supports_detect:
-            candidates = self.provider.detect(number)
-            if candidates:
-                carrier = candidates[0].id
-        return self.provider.track(carrier, number)
+        if carrier_id:
+            return self._track_spec(find_carrier(carrier_id), number)
+        candidates = [s for s in detect_carriers(number) if s.support == "api"]
+        if not candidates:
+            raise ProviderError(
+                "택배사를 특정하지 못했어. list_carriers로 확인하고 carrier를 지정해줘."
+            )
+        errors: list[str] = []
+        for spec in candidates:
+            try:
+                return self._track_spec(spec, number)
+            except ProviderError as exc:
+                errors.append(f"{spec.id}: {exc}")
+        raise ProviderError("조회 실패: " + "; ".join(errors))
+
+    def _track_spec(self, spec, tracking_number: str) -> TrackingResult:
+        if spec.validator is not None and not spec.matches(tracking_number):
+            raise ProviderError(f"운송장번호 형식이 맞지 않음: {spec.id}")
+        result = get_adapter(spec, client=self._new_client()).fetch(tracking_number)
+        if not result.tracking_url:
+            result.tracking_url = spec.url_for(tracking_number)
+        return result
 
     def track_many(self, items: Iterable[Any]) -> list[TrackingResult]:
         results: list[TrackingResult] = []
         for item in items:
             if isinstance(item, dict):
-                number = (
-                    item.get("tracking_number")
-                    or item.get("trackingNumber")
-                    or item.get("number")
-                    or ""
-                )
-                carrier = (
-                    item.get("carrier")
-                    or item.get("carrier_id")
-                    or item.get("carrierId")
-                )
+                number = item.get("tracking_number") or item.get("trackingNumber") or item.get("number") or ""
+                carrier = item.get("carrier") or item.get("carrier_id") or item.get("carrierId")
             else:
                 number = item
                 carrier = None

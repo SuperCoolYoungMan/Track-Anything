@@ -1,48 +1,59 @@
 import json
 
-import pytest
-
 from track_anything import cli
-from track_anything.providers.mock import MockProvider
 from track_anything.service import TrackingService
 
 
-def test_mock_track_auto_carrier():
-    service = TrackingService(MockProvider())
-    result = service.track("123-456")
-    assert result.tracking_number == "123456"
-    assert result.status == "in_transit"
-    assert len(result.events) == 3
-    assert result.carrier_id is not None and result.carrier_id.startswith("mock.")
+def test_detect_13_digits_prefers_epost():
+    service = TrackingService()
+    ids = [c.id for c in service.detect("1" * 13)]
+    assert ids[0] == "kr.epost"
+    assert "us.usps" in ids
 
 
-def test_mock_detect_13_digits():
-    service = TrackingService(MockProvider())
-    carriers = service.recommend_carrier("1" * 13)
-    assert carriers[0].id == "mock.epost"
+def test_track_url_only_carrier():
+    service = TrackingService()
+    result = service.track("123456789012", carrier_id="us.fedex")
+    assert result.status == "unknown"
+    assert result.events == []
+    assert result.tracking_url is not None and "fedex.com" in result.tracking_url
 
 
-def test_track_many():
-    service = TrackingService(MockProvider())
-    results = service.track_many(
-        [{"tracking_number": "111"}, {"tracking_number": "222", "carrier": "mock.dhl"}]
-    )
-    assert len(results) == 2
-    assert results[1].carrier_id == "mock.dhl"
+def test_cj_auto_track_with_fake_opener(fake_opener_factory):
+    def handler(request):
+        if request.full_url.endswith("/ko/tool/parcel/tracking"):
+            return '<input name="_csrf" value="tok">'
+        return {
+            "parcelResultMap": {"resultList": [{"sendrNm": "x"}]},
+            "parcelDetailResultMap": {
+                "resultList": [
+                    {"dTime": "2026-12-15 12:00:00", "regBranNm": "서울", "crgSt": "91", "scanNm": "배달완료"}
+                ]
+            },
+        }
+
+    service = TrackingService(opener=fake_opener_factory(handler))
+    result = service.track("1234567890")
+    assert result.carrier_id == "kr.cjlogistics"
+    assert result.status == "delivered"
 
 
-def test_cli_mock_json(capsys):
-    code = cli.main(["track", "123456789012", "--provider", "mock", "--json"])
-    assert code == 0
+def test_cli_carriers_json(capsys):
+    assert cli.main(["carriers", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["provider"] == "mock"
-    assert data["status"] == "in_transit"
+    by_id = {c["id"]: c for c in data}
+    assert by_id["kr.cjlogistics"]["support"] == "api"
+    assert by_id["de.dhl"]["support"] == "url"
+    assert by_id["jp.yamato"]["support"] == "planned"
 
 
-def test_cli_without_key_returns_2(capsys, monkeypatch):
-    monkeypatch.delenv("SWEETTRACKER_API_KEY", raising=False)
-    monkeypatch.delenv("TRACKINGMORE_API_KEY", raising=False)
-    monkeypatch.delenv("TRACK_PROVIDER", raising=False)
-    code = cli.main(["track", "123456789012"])
-    assert code == 2
-    assert "SWEETTRACKER_API_KEY" in capsys.readouterr().err
+def test_cli_url(capsys):
+    assert cli.main(["url", "123456789012", "--carrier", "us.fedex"]) == 0
+    assert capsys.readouterr().out.strip().startswith("https://www.fedex.com/")
+
+
+def test_cli_track_url_only_json(capsys):
+    assert cli.main(["track", "123456789012", "--carrier", "fedex", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["carrier_id"] == "us.fedex"
+    assert data["status"] == "unknown"

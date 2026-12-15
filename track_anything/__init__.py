@@ -1,10 +1,10 @@
-"""Track Anything: parcel tracking for CLI, Python, and MCP agents."""
+"""Track Anything: direct parcel tracking for CLI, Python, and MCP agents."""
 
+from .carriers import list_carriers
 from .models import Carrier, ProviderError, TrackEvent, TrackingResult
-from .providers import get_default_provider, get_provider
 from .service import TrackingService
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Carrier",
@@ -12,7 +12,6 @@ __all__ = [
     "TrackEvent",
     "TrackingResult",
     "TrackingService",
-    "get_default_provider",
-    "get_provider",
+    "list_carriers",
     "__version__",
 ]

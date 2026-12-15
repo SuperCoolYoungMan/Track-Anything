@@ -6,6 +6,8 @@ import pytest
 class FakeResponse:
     def __init__(self, body: bytes) -> None:
         self._body = body
+        self.status = 200
+        self.headers = {}
 
     def __enter__(self):
         return self
@@ -27,6 +29,8 @@ class FakeOpener:
         payload = self.handler(request)
         if isinstance(payload, bytes):
             body = payload
+        elif isinstance(payload, str):
+            body = payload.encode("utf-8")
         else:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return FakeResponse(body)

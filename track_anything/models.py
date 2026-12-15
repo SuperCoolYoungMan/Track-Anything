@@ -1,4 +1,4 @@
-"""Normalized parcel-tracking data shared by every provider."""
+"""Normalized parcel-tracking data shared by every carrier adapter."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 
 
 class ProviderError(RuntimeError):
-    """Raised when a provider cannot return tracking data."""
+    """Raised when a carrier cannot return tracking data."""
 
 
 def normalize_status(raw: str | None) -> str:
@@ -16,15 +16,15 @@ def normalize_status(raw: str | None) -> str:
     text = str(raw).lower()
     if "incomplete" in text:
         return "unknown"
-    if any(k in text for k in ("배송완료", "배송 완료", "delivered", "completed")):
+    if any(k in text for k in ("배송완료", "배달완료", "배송 완료", "delivered", "completed")):
         return "delivered"
-    if any(k in text for k in ("배송출발", "배달출발", "out_for_delivery", "out for delivery")):
+    if any(k in text for k in ("배송출발", "배달출발", "배송 시작", "out_for_delivery", "out for delivery", "out for delivery:")):
         return "out_for_delivery"
-    if any(k in text for k in ("보류", "반송", "exception", "returned")):
+    if any(k in text for k in ("보류", "반송", "취소", "exception", "returned", "cancel")):
         return "exception"
-    if any(k in text for k in ("집화", "접수", "picked", "collected")):
+    if any(k in text for k in ("집하", "집화", "접수", "picked", "collected", "인수")):
         return "picked_up"
-    if any(k in text for k in ("배송중", "배송 중", "이동중", "in_transit", "in transit", "transit", "shipped", "departed", "arrived")):
+    if any(k in text for k in ("배송중", "배송 중", "이동중", "도착", "출고", "입고", "in_transit", "in transit", "transit", "shipped", "departed", "arrived")):
         return "in_transit"
     return "unknown"
 
@@ -56,7 +56,7 @@ class Carrier:
     name: str
     country: str | None = None
     international: bool = False
-    provider: str = ""
+    support: str = "planned"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,7 +64,7 @@ class Carrier:
             "name": self.name,
             "country": self.country,
             "international": self.international,
-            "provider": self.provider,
+            "support": self.support,
         }
 
 
@@ -75,9 +75,9 @@ class TrackingResult:
     carrier_name: str | None
     status: str
     events: list[TrackEvent] = field(default_factory=list)
-    provider: str = ""
     delivered: bool = False
     estimated_delivery: str | None = None
+    tracking_url: str | None = None
     raw: Any = field(default=None, repr=False, compare=False)
 
     def to_dict(self, include_raw: bool = False) -> dict[str, Any]:
@@ -88,7 +88,7 @@ class TrackingResult:
             "status": self.status,
             "delivered": self.delivered,
             "estimated_delivery": self.estimated_delivery,
-            "provider": self.provider,
+            "tracking_url": self.tracking_url,
             "events": [e.to_dict() for e in self.events],
         }
         if include_raw:

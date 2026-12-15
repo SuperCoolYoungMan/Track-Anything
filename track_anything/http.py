@@ -1,19 +1,26 @@
-"""Small JSON HTTP client built on the standard library."""
+"""Small HTTP client built on the standard library, with cookies."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from http.cookiejar import CookieJar
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from .models import ProviderError
 
 Opener = Callable[..., Any]
 
-
-def _default_opener(request: Request, timeout: float | None = None) -> Any:
-    return urlopen(request, timeout=timeout)
+_DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+}
 
 
 def _error_detail(status: int, body: bytes) -> str:
@@ -32,21 +39,41 @@ def _error_detail(status: int, body: bytes) -> str:
     return f"HTTP {status}: {text[:200]}"
 
 
-class JsonHttpClient:
+@dataclass
+class HttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    @property
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class HttpClient:
+    """One client instance keeps cookies across requests."""
+
     def __init__(self, opener: Opener | None = None, timeout: float = 15.0) -> None:
-        self._opener = opener or _default_opener
+        if opener is None:
+            opener = build_opener(HTTPCookieProcessor(CookieJar())).open
+        self._opener = opener
         self.timeout = timeout
 
-    def request_json(
+    def request(
         self,
         method: str,
         url: str,
         *,
         headers: dict[str, str] | None = None,
+        form: dict[str, str] | None = None,
         json_body: Any = None,
-    ) -> Any:
-        request_headers = dict(headers or {})
+    ) -> HttpResponse:
+        request_headers = dict(_DEFAULT_HEADERS)
+        request_headers.update(headers or {})
         data: bytes | None = None
+        if form is not None:
+            data = urlencode(form).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             request_headers.setdefault("Content-Type", "application/json")
@@ -54,13 +81,26 @@ class JsonHttpClient:
         try:
             with self._opener(request, timeout=self.timeout) as response:
                 body = response.read()
+                status = getattr(response, "status", None)
+                if status is None and hasattr(response, "getcode"):
+                    status = response.getcode()
+                raw_headers = getattr(response, "headers", {}) or {}
+                items = raw_headers.items() if hasattr(raw_headers, "items") else []
+                header_map = {str(k).lower(): str(v) for k, v in items}
         except HTTPError as exc:
             raise ProviderError(_error_detail(exc.code, exc.read())) from None
         except URLError as exc:
             raise ProviderError(f"network error: {exc.reason}") from None
-        if not body:
+        return HttpResponse(status=int(status or 200), headers=header_map, body=body)
+
+    def request_json(self, method: str, url: str, **kwargs: Any) -> Any:
+        response = self.request(method, url, **kwargs)
+        if not response.body:
             return None
         try:
-            return json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return json.loads(response.text)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise ProviderError(f"invalid JSON response: {exc}") from None
+
+    def request_text(self, method: str, url: str, **kwargs: Any) -> str:
+        return self.request(method, url, **kwargs).text

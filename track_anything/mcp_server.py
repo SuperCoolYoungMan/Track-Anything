@@ -1,4 +1,4 @@
-"""MCP server exposing parcel tracking tools to agents."""
+"""MCP server exposing direct carrier tracking tools to agents."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from .models import ProviderError
 from .service import TrackingService
 
 
-def _service(provider_name: str | None = None) -> TrackingService:
-    return TrackingService.from_env(provider_name)
+def _service() -> TrackingService:
+    return TrackingService.from_env()
 
 
 def build_server() -> Any:
@@ -26,32 +26,32 @@ def build_server() -> Any:
     mcp = FastMCP("track-anything")
 
     @mcp.tool()
-    def list_carriers(provider: str | None = None) -> list[dict[str, Any]]:
-        """List carriers supported by the selected tracking provider."""
-        return [c.to_dict() for c in _service(provider).list_carriers()]
+    def list_carriers() -> list[dict[str, Any]]:
+        """List carriers. support is api, url, or planned."""
+        return [c.to_dict() for c in _service().list_carriers()]
 
     @mcp.tool()
-    def recommend_carrier(
-        tracking_number: str, provider: str | None = None
-    ) -> list[dict[str, Any]]:
-        """Recommend carriers for a tracking number."""
-        return [c.to_dict() for c in _service(provider).recommend_carrier(tracking_number)]
+    def detect_carrier(tracking_number: str) -> list[dict[str, Any]]:
+        """Find candidate carriers matching a tracking number format."""
+        return [c.to_dict() for c in _service().detect(tracking_number)]
+
+    @mcp.tool()
+    def tracking_url(tracking_number: str, carrier: str) -> dict[str, Any]:
+        """Return the carrier official tracking page URL for a parcel."""
+        service = _service()
+        return {"carrier": carrier, "tracking_url": service.tracking_url(tracking_number, carrier)}
 
     @mcp.tool()
     def track_parcel(
-        tracking_number: str,
-        carrier: str | None = None,
-        provider: str | None = None,
+        tracking_number: str, carrier: str | None = None
     ) -> dict[str, Any]:
-        """Track one parcel. Carrier is auto-detected when omitted."""
-        return _service(provider).track(tracking_number, carrier).to_dict()
+        """Track one parcel directly with the carrier. Carrier is detected when omitted."""
+        return _service().track(tracking_number, carrier).to_dict()
 
     @mcp.tool()
-    def track_parcels(
-        items: list[dict[str, Any]], provider: str | None = None
-    ) -> list[dict[str, Any]]:
+    def track_parcels(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Track several parcels. Each item needs tracking_number."""
-        return [r.to_dict() for r in _service(provider).track_many(items)]
+        return [r.to_dict() for r in _service().track_many(items)]
 
     return mcp
 
