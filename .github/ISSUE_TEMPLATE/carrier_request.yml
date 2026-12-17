@@ -1,0 +1,34 @@
+name: Carrier request
+description: Request a new carrier adapter or report a carrier endpoint change
+title: "[Carrier]: "
+labels: [carrier]
+body:
+  - type: input
+    id: carrier
+    attributes:
+      label: Carrier name
+    validations:
+      required: true
+  - type: input
+    id: country
+    attributes:
+      label: Country / region
+    validations:
+      required: true
+  - type: input
+    id: tracking_url
+    attributes:
+      label: Official tracking page
+      description: Use the carrier's official site. Do not provide a real tracking number.
+    validations:
+      required: true
+  - type: textarea
+    id: format
+    attributes:
+      label: Tracking-number format
+      description: Describe length, alphabet, checksum, and example shape using dummy values.
+  - type: textarea
+    id: notes
+    attributes:
+      label: API or page notes
+      description: Mention authentication requirements, response format, and any terms-of-use constraints.

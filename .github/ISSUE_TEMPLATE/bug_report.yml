@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a CLI, library, MCP, or carrier parsing problem
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not include API keys or private shipment data.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `track-anything --version` or the commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface
+      options:
+        - CLI
+        - Rust library
+        - MCP stdio
+        - MCP Streamable HTTP
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: carrier
+    attributes:
+      label: Carrier id
+      placeholder: kr.cjlogistics
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Include the command/tool call and a sanitized tracking-number shape, not a real number.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and sanitized output
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust version, MCP client, and relevant configuration.
+    validations:
+      required: true

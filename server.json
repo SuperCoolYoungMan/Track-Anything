@@ -1,0 +1,55 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SuperCoolYoungMan/track-anything",
+  "title": "Track Anything",
+  "description": "Fast carrier-direct parcel tracking for CLI, Rust, and MCP agents.",
+  "repository": {
+    "url": "https://github.com/SuperCoolYoungMan/Track-Anything",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/SuperCoolYoungMan/Track-Anything#readme",
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "track-anything",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "DHL_API_KEY",
+          "description": "Optional DHL Shipment Tracking API key",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "FEDEX_CLIENT_ID",
+          "description": "Optional FedEx developer client id",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "FEDEX_CLIENT_SECRET",
+          "description": "Optional FedEx developer client secret",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "USPS_CLIENT_ID",
+          "description": "Optional USPS developer client id",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "USPS_CLIENT_SECRET",
+          "description": "Optional USPS developer client secret",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

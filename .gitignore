@@ -6,3 +6,6 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+/target/
+*.log
+.DS_Store
