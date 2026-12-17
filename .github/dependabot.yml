@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: criterion
+        update-types:
+          - version-update:semver-major
   - package-ecosystem: pip
     directory: /
     schedule:
@@ -15,3 +19,7 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
+        versions:
+          - "*"
