@@ -36,13 +36,18 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-13
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-14
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install GNU tar
+        if: runner.os == 'macOS'
+        run: brew list gnu-tar >/dev/null 2>&1 || brew install gnu-tar
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: track-anything,track-anything-mcp
