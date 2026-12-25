@@ -1,16 +1,18 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use encoding_rs::Encoding;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE,
+};
 use reqwest::{Method, StatusCode};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
 use url::Url;
 
@@ -46,9 +48,26 @@ const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'\'')
     .add(b'!');
 
+const OAUTH_EXPIRY_MARGIN: Duration = Duration::from_secs(30);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 /// Percent-encode a value for use in a query parameter or URL path segment.
 pub fn encode_component(value: &str) -> String {
     utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
+}
+
+/// Extract `name=value` pairs from `Set-Cookie` headers for explicit forwarding
+/// without relying on a process-global cookie jar.
+pub fn cookie_header_from_set_cookie(headers: &HeaderMap) -> Option<String> {
+    let pairs = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .map(str::trim)
+        .filter(|pair| pair.contains('='))
+        .collect::<Vec<_>>();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +82,10 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: HeaderMap,
     pub body: Option<HttpBody>,
+    /// Marks whether the request carries carrier API credentials.
+    pub send_credentials: bool,
+    /// When false, HTTP redirects are not followed (prevents forwarding API keys).
+    pub follow_redirects: bool,
 }
 
 impl HttpRequest {
@@ -72,6 +95,8 @@ impl HttpRequest {
             url: url.into(),
             headers: HeaderMap::new(),
             body: None,
+            send_credentials: false,
+            follow_redirects: true,
         }
     }
 
@@ -88,6 +113,8 @@ impl HttpRequest {
                     .map(|(key, value)| (key.into(), value.into()))
                     .collect(),
             )),
+            send_credentials: false,
+            follow_redirects: true,
         }
     }
 
@@ -97,6 +124,8 @@ impl HttpRequest {
             url: url.into(),
             headers: HeaderMap::new(),
             body: Some(HttpBody::Json(body)),
+            send_credentials: false,
+            follow_redirects: true,
         }
     }
 
@@ -110,8 +139,21 @@ impl HttpRequest {
         self
     }
 
-    pub fn bearer(self, token: &str) -> Self {
+    pub fn bearer(mut self, token: &str) -> Self {
+        self.send_credentials = true;
+        self.follow_redirects = false;
         self.header("authorization", format!("Bearer {token}"))
+    }
+
+    pub fn with_credentials(mut self) -> Self {
+        self.send_credentials = true;
+        self.follow_redirects = false;
+        self
+    }
+
+    pub fn no_redirects(mut self) -> Self {
+        self.follow_redirects = false;
+        self
     }
 }
 
@@ -149,18 +191,28 @@ struct CachedToken {
 }
 
 #[derive(Debug, Clone, Default)]
-struct CircuitState {
-    consecutive_failures: u32,
-    open_until: Option<Instant>,
+enum CircuitState {
+    #[default]
+    Closed,
+    Failing {
+        consecutive_failures: u32,
+    },
+    Open {
+        open_until: Instant,
+    },
+    HalfOpen,
 }
 
-/// Shared async HTTP client with pooling, cookies, retries, and per-host limits.
+/// Shared async HTTP client with pooling, isolated sessions, retries,
+/// per-host rate limits, OAuth single-flight caching, and half-open circuit breaking.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
+    no_redirect: reqwest::Client,
     config: Arc<Config>,
     host_limiters: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
+    token_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     circuits: Arc<Mutex<HashMap<String, CircuitState>>>,
 }
 
@@ -171,27 +223,57 @@ impl HttpClient {
             ACCEPT_LANGUAGE,
             HeaderValue::from_static("ko-KR,ko;q=0.9,en;q=0.5"),
         );
-        let inner = reqwest::Client::builder()
-            .use_rustls_tls()
-            .default_headers(default_headers)
-            .timeout(config.request_timeout)
-            .connect_timeout(config.connect_timeout)
-            .cookie_store(true)
-            .gzip(true)
-            .brotli(true)
-            .user_agent(config.user_agent.clone())
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .pool_max_idle_per_host(config.per_host_concurrency)
-            .tcp_keepalive(Duration::from_secs(30))
+        let https_only = config.https_only;
+        let same_host_redirect = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.stop();
+            }
+            let target = attempt.url();
+            if https_only && target.scheme() != "https" {
+                return attempt.error("refusing non-HTTPS redirect");
+            }
+            if let Some(prev) = attempt.previous().last()
+                && !same_origin_host(prev, target)
+            {
+                return attempt.error("refusing cross-host redirect");
+            }
+            attempt.follow()
+        });
+
+        let base_builder = || {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .https_only(config.https_only)
+                .default_headers(default_headers.clone())
+                .timeout(config.request_timeout)
+                .connect_timeout(config.connect_timeout)
+                .gzip(true)
+                .brotli(true)
+                .user_agent(config.user_agent.clone())
+                .pool_max_idle_per_host(config.per_host_concurrency)
+                .tcp_keepalive(Duration::from_secs(30))
+        };
+
+        let inner = base_builder()
+            .redirect(same_host_redirect)
             .build()
             .map_err(|error| {
                 TrackingError::internal(format!("HTTP client init failed: {error}"))
             })?;
+        let no_redirect = base_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| {
+                TrackingError::internal(format!("HTTP no-redirect client init failed: {error}"))
+            })?;
+
         Ok(Self {
             inner,
+            no_redirect,
             config,
             host_limiters: Arc::new(Mutex::new(HashMap::new())),
             token_cache: Arc::new(Mutex::new(HashMap::new())),
+            token_locks: Arc::new(Mutex::new(HashMap::new())),
             circuits: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -250,57 +332,92 @@ impl HttpClient {
             .unwrap_or_else(|| "unknown".to_string())
     }
 
-    async fn limiter_for(&self, host: &str) -> Result<Arc<Semaphore>> {
-        let mut limiters = self.host_limiters.lock().await;
-        Ok(limiters
+    fn limiter_for(&self, host: &str) -> Arc<Semaphore> {
+        let mut limiters = self
+            .host_limiters
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        limiters
             .entry(host.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_host_concurrency)))
-            .clone())
+            .clone()
     }
 
-    async fn check_circuit(&self, host: &str) -> Result<()> {
+    /// Returns `Ok(true)` if this call owns the half-open probe slot.
+    fn acquire_circuit(&self, host: &str) -> Result<bool> {
         if self.config.circuit_breaker_threshold == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        let mut circuits = self.circuits.lock().await;
-        if let Some(state) = circuits.get_mut(host)
-            && let Some(open_until) = state.open_until
-        {
-            if open_until > Instant::now() {
-                return Err(TrackingError::upstream(format!(
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = Instant::now();
+        match circuits.get(host) {
+            Some(CircuitState::Open { open_until }) if *open_until > now => {
+                Err(TrackingError::upstream(format!(
                     "circuit breaker open for {host}; retry after cooldown"
-                )));
+                )))
             }
-            state.open_until = None;
-            state.consecutive_failures = 0;
+            Some(CircuitState::Open { .. }) => {
+                circuits.insert(host.to_string(), CircuitState::HalfOpen);
+                Ok(true)
+            }
+            Some(CircuitState::HalfOpen) => Err(TrackingError::upstream(format!(
+                "circuit breaker half-open for {host}; probe in flight"
+            ))),
+            _ => Ok(false),
         }
-        Ok(())
     }
 
-    async fn record_success(&self, host: &str) {
+    fn record_success(&self, host: &str) {
         if self.config.circuit_breaker_threshold == 0 {
             return;
         }
-        if let Some(state) = self.circuits.lock().await.get_mut(host) {
-            state.consecutive_failures = 0;
-            state.open_until = None;
-        }
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        circuits.insert(host.to_string(), CircuitState::Closed);
     }
 
-    async fn record_failure(&self, host: &str, retryable: bool) {
-        if !retryable || self.config.circuit_breaker_threshold == 0 {
+    fn record_failure(&self, host: &str, is_probe: bool) {
+        if self.config.circuit_breaker_threshold == 0 {
             return;
         }
-        let mut circuits = self.circuits.lock().await;
-        let state = circuits.entry(host.to_string()).or_default();
-        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        if state.consecutive_failures >= self.config.circuit_breaker_threshold {
-            state.open_until = Some(Instant::now() + self.config.circuit_breaker_cooldown);
-            state.consecutive_failures = 0;
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let open_until = Instant::now() + self.config.circuit_breaker_cooldown;
+        if is_probe {
+            circuits.insert(host.to_string(), CircuitState::Open { open_until });
+            tracing::warn!(
+                host,
+                cooldown_secs = self.config.circuit_breaker_cooldown.as_secs(),
+                "carrier circuit breaker re-opened after failed probe"
+            );
+            return;
+        }
+        let next = match circuits.get(host) {
+            Some(CircuitState::Failing {
+                consecutive_failures,
+            }) => consecutive_failures.saturating_add(1),
+            _ => 1,
+        };
+        if next >= self.config.circuit_breaker_threshold {
+            circuits.insert(host.to_string(), CircuitState::Open { open_until });
             tracing::warn!(
                 host,
                 cooldown_secs = self.config.circuit_breaker_cooldown.as_secs(),
                 "carrier circuit breaker opened"
+            );
+        } else {
+            circuits.insert(
+                host.to_string(),
+                CircuitState::Failing {
+                    consecutive_failures: next,
+                },
             );
         }
     }
@@ -308,11 +425,18 @@ impl HttpClient {
     /// Execute a request with bounded retries and exponential backoff + jitter.
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse> {
         let host = Self::host_key(&request.url);
-        self.check_circuit(&host).await?;
-        let limiter = self.limiter_for(&host).await?;
+        let mut is_probe = self.acquire_circuit(&host)?;
+        let limiter = self.limiter_for(&host);
         let mut last_error = TrackingError::internal("request did not run");
+        let mut failed_retryable = false;
 
         for attempt in 0..=self.config.max_retries {
+            if attempt > 0 && !is_probe {
+                is_probe = match self.acquire_circuit(&host) {
+                    Ok(probe) => probe,
+                    Err(error) => return Err(error),
+                };
+            }
             let permit = limiter
                 .clone()
                 .acquire_owned()
@@ -323,17 +447,20 @@ impl HttpClient {
 
             match outcome {
                 Ok(response) => {
-                    self.record_success(&host).await;
+                    self.record_success(&host);
                     return Ok(response);
                 }
                 Err(AttemptFailure::Fatal(error)) => {
-                    self.record_failure(&host, error.retryable).await;
+                    // 404/400/401/403 mean the host answered cleanly; close any half-open probe.
+                    if matches!(error.code, ErrorCode::NotFound) || is_probe {
+                        self.record_success(&host);
+                    }
                     return Err(error);
                 }
                 Err(AttemptFailure::Retryable { error, retry_after }) => {
-                    self.record_failure(&host, true).await;
+                    failed_retryable = true;
                     last_error = error;
-                    if attempt == self.config.max_retries {
+                    if is_probe || attempt == self.config.max_retries {
                         break;
                     }
                     let exponential = self
@@ -345,7 +472,7 @@ impl HttpClient {
                     ));
                     let delay = retry_after
                         .unwrap_or(exponential + jitter)
-                        .min(Duration::from_secs(10));
+                        .min(MAX_RETRY_DELAY);
                     tracing::debug!(
                         attempt = attempt + 1,
                         delay_ms = delay.as_millis() as u64,
@@ -356,6 +483,9 @@ impl HttpClient {
                 }
             }
         }
+        if failed_retryable {
+            self.record_failure(&host, is_probe);
+        }
         Err(last_error)
     }
 
@@ -363,8 +493,12 @@ impl HttpClient {
         &self,
         request: &HttpRequest,
     ) -> std::result::Result<HttpResponse, AttemptFailure> {
-        let mut builder = self
-            .inner
+        let client = if request.follow_redirects {
+            &self.inner
+        } else {
+            &self.no_redirect
+        };
+        let mut builder = client
             .request(request.method.clone(), &request.url)
             .headers(request.headers.clone());
         builder = match &request.body {
@@ -374,15 +508,22 @@ impl HttpClient {
         };
 
         let mut response = builder.send().await.map_err(|error| {
-            let (code, retryable) = if error.is_timeout() {
-                (ErrorCode::Timeout, true)
+            let code = if error.is_timeout() {
+                ErrorCode::Timeout
             } else {
-                (ErrorCode::Network, true)
+                ErrorCode::Network
             };
-            AttemptFailure::Retryable {
-                error: TrackingError::new(code, format!("network error: {error}"))
-                    .retryable(retryable),
-                retry_after: None,
+            if error.is_redirect() {
+                AttemptFailure::Fatal(TrackingError::new(
+                    ErrorCode::Http,
+                    format!("redirect blocked: {error}"),
+                ))
+            } else {
+                AttemptFailure::Retryable {
+                    error: TrackingError::new(code, format!("network error: {error}"))
+                        .retryable(true),
+                    retry_after: None,
+                }
             }
         })?;
 
@@ -433,14 +574,12 @@ impl HttpClient {
             });
         }
 
-        let retry_after = headers
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs);
+        let retry_after = parse_retry_after(&headers);
         let message = error_detail(status, &body);
         let error = match status.as_u16() {
-            401 | 403 => TrackingError::authentication(message),
+            401 => TrackingError::authentication(message),
+            403 if request.send_credentials => TrackingError::authentication(message),
+            403 => TrackingError::blocked(message),
             404 => TrackingError::not_found(message),
             408 => TrackingError::new(ErrorCode::Timeout, message).retryable(true),
             429 => TrackingError::new(ErrorCode::RateLimited, message).retryable(true),
@@ -454,7 +593,37 @@ impl HttpClient {
         }
     }
 
-    /// Fetch and cache an OAuth2 client-credentials token.
+    fn cached_token(&self, cache_key: &str) -> Option<String> {
+        let cache = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache
+            .get(cache_key)
+            .filter(|token| token.expires_at > Instant::now() + OAUTH_EXPIRY_MARGIN)
+            .map(|token| token.value.clone())
+    }
+
+    fn token_lock(&self, cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .token_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Evict a cached OAuth token (e.g. after an upstream 401 response).
+    pub fn invalidate_oauth_token(&self, cache_key: &str) {
+        self.token_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(cache_key);
+    }
+
+    /// Fetch and cache an OAuth2 client-credentials token using per-key single-flight.
     pub async fn oauth_token(
         &self,
         cache_key: impl Into<String>,
@@ -462,13 +631,20 @@ impl HttpClient {
         form: Vec<(String, String)>,
     ) -> Result<String> {
         let cache_key = cache_key.into();
-        if let Some(token) = self.token_cache.lock().await.get(&cache_key)
-            && token.expires_at > Instant::now() + Duration::from_secs(5)
-        {
-            return Ok(token.value.clone());
+        if let Some(token) = self.cached_token(&cache_key) {
+            return Ok(token);
         }
 
-        let payload: Value = self.post_form_json(url, form).await?;
+        let lock = self.token_lock(&cache_key);
+        let _guard = lock.lock().await;
+        if let Some(token) = self.cached_token(&cache_key) {
+            return Ok(token);
+        }
+
+        let response = self
+            .request(HttpRequest::post_form(url, form).with_credentials())
+            .await?;
+        let payload: Value = response.json()?;
         let token = payload
             .get("access_token")
             .and_then(Value::as_str)
@@ -481,14 +657,17 @@ impl HttpClient {
             .get("expires_in")
             .and_then(Value::as_u64)
             .unwrap_or(3_600)
-            .clamp(30, 86_400);
-        self.token_cache.lock().await.insert(
-            cache_key,
-            CachedToken {
-                value: token.clone(),
-                expires_at: Instant::now() + Duration::from_secs(expires_in),
-            },
-        );
+            .clamp(60, 86_400);
+        self.token_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                cache_key,
+                CachedToken {
+                    value: token.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(expires_in),
+                },
+            );
         Ok(token)
     }
 }
@@ -499,6 +678,23 @@ enum AttemptFailure {
         error: TrackingError,
         retry_after: Option<Duration>,
     },
+}
+
+fn same_origin_host(a: &Url, b: &Url) -> bool {
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+        _ => false,
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_DELAY));
+    }
+    let when = httpdate::parse_http_date(raw).ok()?;
+    let delta = when.duration_since(SystemTime::now()).unwrap_or_default();
+    Some(delta.min(MAX_RETRY_DELAY))
 }
 
 fn error_detail(status: StatusCode, body: &[u8]) -> String {
@@ -515,16 +711,19 @@ fn error_detail(status: StatusCode, body: &[u8]) -> String {
             .or_else(|| payload.get("Code"))
             .and_then(Value::as_str);
         if let (Some(code), Some(message)) = (code, message) {
-            return format!("HTTP {status} code={code}: {message}");
+            return format!(
+                "HTTP {status} code={code}: {}",
+                message.chars().take(160).collect::<String>()
+            );
         }
         if let Some(message) = message {
-            return format!("HTTP {status}: {message}");
+            return format!(
+                "HTTP {status}: {}",
+                message.chars().take(160).collect::<String>()
+            );
         }
     }
-    format!(
-        "HTTP {status}: {}",
-        trimmed.chars().take(200).collect::<String>()
-    )
+    format!("HTTP {status}")
 }
 
 /// Small helper used by tests and adapter implementations.

@@ -1,5 +1,8 @@
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 use url::form_urlencoded;
 
 use crate::carriers::html::{
@@ -8,15 +11,49 @@ use crate::carriers::html::{
 };
 use crate::carriers::{AdapterKind, CarrierSpec, result_from_events, spec_for, with_raw};
 use crate::config::Config;
-use crate::error::{Result, TrackingError};
-use crate::http::{HttpClient, HttpRequest, encode_component};
+use crate::error::{ErrorCode, Result, TrackingError};
+use crate::http::{HttpClient, HttpRequest, cookie_header_from_set_cookie, encode_component};
 use crate::models::{TrackEvent, TrackingResult};
 
 const CJ_ENTRY_URL: &str = "https://www.cjlogistics.com/ko/tool/parcel/tracking";
 const CJ_DETAIL_URL: &str = "https://www.cjlogistics.com/ko/tool/parcel/tracking-detail";
+const EPOST_URL: &str = "https://service.epost.go.kr/trace.RetrieveDomRigiTraceList.comm";
 const HANJIN_RESULT_URL: &str = "https://www.hanjin.com/kor/CMS/DeliveryMgr/WaybillResult.do";
+const LOGEN_TRACE_URL: &str = "https://www.ilogen.com/web/personal/trace";
 const LOTTE_API_URL: &str = "https://ftr.alps.llogis.com:18260/openapi/ftr/getCustomerInvTracking";
+const CVSNET_URL: &str = "https://www.cvsnet.co.kr/invoice/tracking.do";
 const DAESIN_SEARCH_URL: &str = "https://www.ds3211.co.kr/freight/internalFreightSearch.ht";
+const COUPANG_URL: &str = "https://www.coupangls.com/web/modal/invoice";
+
+const CJ_SESSION_TTL: Duration = Duration::from_secs(600);
+
+static RE_CSRF_NAME_FIRST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"name="_csrf"\s+value="([^"]+)""#).expect("valid regex"));
+static RE_CSRF_VALUE_FIRST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"value="([^"]+)"[^>]*name="_csrf""#).expect("valid regex"));
+static RE_COMM_SEC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)class="[^"]*comm-sec[^"]*"[^>]*>(.*?)</div>"#).expect("valid regex")
+});
+static RE_EFFECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)class="[^"]*effect[^"]*"[^>]*>(.*?)</div>"#).expect("valid regex")
+});
+static RE_MODAL_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)class="[^"]*modal-body[^"]*"[^>]*>(.*?)</div>"#).expect("valid regex")
+});
+static RE_CVSNET_VAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"var\s+trackingInfo\s*=").expect("valid regex"));
+
+#[derive(Clone)]
+struct CjSession {
+    entry_url: String,
+    csrf: String,
+    cookie: Option<String>,
+    expires_at: Instant,
+}
+
+static CJ_SESSION_CACHE: LazyLock<Mutex<Option<CjSession>>> = LazyLock::new(|| Mutex::new(None));
+static CJ_SESSION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn spec(kind: AdapterKind) -> &'static CarrierSpec {
     spec_for(kind).expect("carrier spec must exist for adapter")
@@ -28,10 +65,6 @@ fn string_value(value: Option<&Value>) -> Option<String> {
         Value::String(_) | Value::Null => None,
         other => Some(other.to_string()),
     }
-}
-
-fn regex(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static adapter regex must be valid")
 }
 
 fn cj_status_code(code: &str) -> Option<&'static str> {
@@ -47,14 +80,10 @@ fn cj_status_code(code: &str) -> Option<&'static str> {
 
 pub(crate) fn parse_cj_payload(payload: &Value, tracking_number: &str) -> Result<TrackingResult> {
     let detail = payload.get("parcelDetailResultMap");
-    let parcel = payload.get("parcelResultMap");
     let events_raw = detail
         .and_then(|value| value.get("resultList"))
         .and_then(Value::as_array);
-    let parcels = parcel
-        .and_then(|value| value.get("resultList"))
-        .and_then(Value::as_array);
-    if events_raw.is_none_or(Vec::is_empty) && parcels.is_none_or(Vec::is_empty) {
+    if events_raw.is_none_or(Vec::is_empty) {
         return Err(TrackingError::not_found("CJ대한통운 조회 결과가 없습니다"));
     }
 
@@ -75,34 +104,110 @@ pub(crate) fn parse_cj_payload(payload: &Value, tracking_number: &str) -> Result
             None,
         ));
     }
+    if events.is_empty() && !delivered {
+        return Err(TrackingError::not_found("CJ대한통운 조회 결과가 없습니다"));
+    }
     let result = result_from_events(spec(AdapterKind::Cj), tracking_number, events, delivered);
     Ok(with_raw(result, payload.clone()))
 }
 
-pub(crate) async fn cj_fetch(
-    http: &HttpClient,
-    _config: &Config,
-    tracking_number: &str,
-) -> Result<TrackingResult> {
-    let html = http.get_text(CJ_ENTRY_URL).await?;
-    let csrf = regex(r#"name="_csrf"\s+value="([^"]+)""#)
+fn cached_cj_session(entry_url: &str) -> Option<CjSession> {
+    let cache = CJ_SESSION_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    cache
+        .as_ref()
+        .filter(|session| session.entry_url == entry_url && session.expires_at > Instant::now())
+        .cloned()
+}
+
+fn invalidate_cj_session(entry_url: &str) {
+    let mut cache = CJ_SESSION_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if cache
+        .as_ref()
+        .is_some_and(|session| session.entry_url == entry_url)
+    {
+        *cache = None;
+    }
+}
+
+async fn cj_session(http: &HttpClient, entry_url: &str, force_refresh: bool) -> Result<CjSession> {
+    if !force_refresh && let Some(session) = cached_cj_session(entry_url) {
+        return Ok(session);
+    }
+    let _guard = CJ_SESSION_LOCK.lock().await;
+    if !force_refresh && let Some(session) = cached_cj_session(entry_url) {
+        return Ok(session);
+    }
+    let page = http.get(entry_url).await?;
+    let cookie = cookie_header_from_set_cookie(&page.headers);
+    let html = page.text();
+    let csrf = RE_CSRF_NAME_FIRST
         .captures(&html)
-        .or_else(|| regex(r#"value="([^"]+)"[^>]*name="_csrf""#).captures(&html))
+        .or_else(|| RE_CSRF_VALUE_FIRST.captures(&html))
         .and_then(|captures| captures.get(1))
         .map(|value| value.as_str().to_string())
-        .ok_or_else(|| TrackingError::parse("CJ대한통운 _csrf를 찾지 못했어"))?;
-    let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair("paramInvcNo", tracking_number)
-        .append_pair("_csrf", &csrf)
-        .finish();
-    let response = http
-        .request(HttpRequest::post_form(
-            format!("{CJ_DETAIL_URL}?{query}"),
+        .ok_or_else(|| TrackingError::parse("CJ대한통운 _csrf 토큰을 찾지 못했습니다"))?;
+    let session = CjSession {
+        entry_url: entry_url.to_string(),
+        csrf,
+        cookie,
+        expires_at: Instant::now() + CJ_SESSION_TTL,
+    };
+    *CJ_SESSION_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(session.clone());
+    Ok(session)
+}
+
+pub(crate) async fn cj_fetch(
+    http: &HttpClient,
+    config: &Config,
+    tracking_number: &str,
+) -> Result<TrackingResult> {
+    let entry_url = config.endpoint("kr.cjlogistics.entry", CJ_ENTRY_URL);
+    let detail_url = config.endpoint("kr.cjlogistics.detail", CJ_DETAIL_URL);
+
+    for attempt in 0..2 {
+        let session = cj_session(http, &entry_url, attempt > 0).await?;
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("paramInvcNo", tracking_number)
+            .append_pair("_csrf", &session.csrf)
+            .finish();
+        let mut request = HttpRequest::post_form(
+            format!("{detail_url}?{query}"),
             Vec::<(String, String)>::new(),
-        ))
-        .await?;
-    let payload: Value = response.json()?;
-    parse_cj_payload(&payload, tracking_number)
+        )
+        .header("Referer", &entry_url);
+        if let Some(cookie) = &session.cookie {
+            request = request.header("Cookie", cookie);
+        }
+        match http.request(request).await {
+            Ok(response) => match response.json::<Value>() {
+                Ok(payload) => return parse_cj_payload(&payload, tracking_number),
+                Err(error) if attempt == 0 => {
+                    tracing::debug!(%error, "CJ detail returned non-JSON; refreshing session");
+                    invalidate_cj_session(&entry_url);
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error)
+                if attempt == 0
+                    && matches!(
+                        error.code,
+                        ErrorCode::Blocked | ErrorCode::AuthenticationRequired
+                    ) =>
+            {
+                invalidate_cj_session(&entry_url);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(TrackingError::upstream(
+        "CJ대한통운 세션 갱신 후에도 조회하지 못했습니다",
+    ))
 }
 
 pub(crate) fn parse_epost_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
@@ -135,18 +240,17 @@ pub(crate) fn parse_epost_html(html: &str, tracking_number: &str) -> Result<Trac
 
 pub(crate) async fn epost_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = spec(AdapterKind::Epost)
-        .url_for(tracking_number)
-        .ok_or_else(|| TrackingError::unsupported("우체국 URL이 없습니다"))?;
+    let base = config.endpoint("kr.epost", EPOST_URL);
+    let url = format!("{base}?sid1={}", encode_component(tracking_number));
     let html = http.get_text(url).await?;
     parse_epost_html(&html, tracking_number)
 }
 
 fn comm_section_text(html: &str) -> String {
-    regex(r#"(?s)class="[^"]*comm-sec[^"]*"[^>]*>(.*?)</div>"#)
+    RE_COMM_SEC
         .captures(html)
         .and_then(|captures| captures.get(1))
         .map(|value| strip_tags(value.as_str()))
@@ -191,12 +295,13 @@ pub(crate) fn parse_hanjin_html(html: &str, tracking_number: &str) -> Result<Tra
 
 pub(crate) async fn hanjin_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let url = config.endpoint("kr.hanjin", HANJIN_RESULT_URL);
     let html = http
         .post_form_text(
-            HANJIN_RESULT_URL,
+            url,
             [
                 ("wblnum", tracking_number),
                 ("mCode", "MN038"),
@@ -252,12 +357,11 @@ pub(crate) fn parse_logen_html(html: &str, tracking_number: &str) -> Result<Trac
 
 pub(crate) async fn logen_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = spec(AdapterKind::Logen)
-        .url_for(tracking_number)
-        .ok_or_else(|| TrackingError::unsupported("로젠택배 URL이 없습니다"))?;
+    let base = config.endpoint("kr.logen", LOGEN_TRACE_URL);
+    let url = format!("{base}/{}", encode_component(tracking_number));
     let html = http.get_text(url).await?;
     parse_logen_html(&html, tracking_number)
 }
@@ -324,25 +428,31 @@ pub(crate) fn parse_lotte_payload(
 
 pub(crate) async fn lotte_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = format!(
-        "{LOTTE_API_URL}?invNo={}",
-        encode_component(tracking_number)
-    );
+    let base = config.endpoint("kr.lotte", LOTTE_API_URL);
+    let url = format!("{base}?invNo={}", encode_component(tracking_number));
     let payload: Value = http.get_json(url).await?;
     parse_lotte_payload(&payload, tracking_number)
 }
 
 pub(crate) fn parse_cvsnet_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
-    let captures = regex(r"(?s)var\s+trackingInfo\s*=\s*(\{.*?\});\s*(?:\r?\n|$)")
-        .captures(html)
-        .ok_or_else(|| TrackingError::parse("CVSnet trackingInfo를 찾지 못했어"))?;
-    let data: Value = serde_json::from_str(
-        captures.get(1).map(|value| value.as_str()).unwrap_or("{}"),
-    )
-    .map_err(|error| TrackingError::parse(format!("CVSnet trackingInfo 파싱 실패: {error}")))?;
+    let matched = RE_CVSNET_VAR
+        .find(html)
+        .ok_or_else(|| TrackingError::parse("CVSnet trackingInfo를 찾지 못했습니다"))?;
+    let after = html[matched.end()..].trim_start();
+    if !after.starts_with('{') {
+        return Err(TrackingError::parse(
+            "CVSnet trackingInfo JSON 객체를 찾지 못했습니다",
+        ));
+    }
+    let data: Value = Deserializer::from_str(after)
+        .into_iter::<Value>()
+        .next()
+        .transpose()
+        .map_err(|error| TrackingError::parse(format!("CVSnet trackingInfo 파싱 실패: {error}")))?
+        .ok_or_else(|| TrackingError::parse("CVSnet trackingInfo가 비어 있습니다"))?;
     let code = data.get("code").and_then(Value::as_i64);
     if matches!(code, Some(100 | 400 | 404)) {
         return Err(TrackingError::not_found(
@@ -380,18 +490,17 @@ pub(crate) fn parse_cvsnet_html(html: &str, tracking_number: &str) -> Result<Tra
 
 pub(crate) async fn cvsnet_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = spec(AdapterKind::Cvsnet)
-        .url_for(tracking_number)
-        .ok_or_else(|| TrackingError::unsupported("편의점택배 URL이 없습니다"))?;
+    let base = config.endpoint("kr.cvsnet", CVSNET_URL);
+    let url = format!("{base}?invoice_no={}", encode_component(tracking_number));
     let html = http.get_text(url).await?;
     parse_cvsnet_html(&html, tracking_number)
 }
 
 fn effect_message(html: &str) -> String {
-    regex(r#"(?s)class="[^"]*effect[^"]*"[^>]*>(.*?)</div>"#)
+    RE_EFFECT
         .captures(html)
         .and_then(|captures| captures.get(1))
         .map(|value| strip_tags(value.as_str()))
@@ -467,21 +576,19 @@ pub(crate) fn parse_daesin_html(html: &str, tracking_number: &str) -> Result<Tra
 
 pub(crate) async fn daesin_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let url = config.endpoint("kr.daesin", DAESIN_SEARCH_URL);
     let response = http
-        .request(HttpRequest::post_form(
-            DAESIN_SEARCH_URL,
-            [("billno", tracking_number)],
-        ))
+        .request(HttpRequest::post_form(url, [("billno", tracking_number)]))
         .await?;
     let html = response.text_with_encoding(encoding_rs::EUC_KR);
     parse_daesin_html(&html, tracking_number)
 }
 
 fn modal_message(html: &str) -> String {
-    regex(r#"(?s)class="[^"]*modal-body[^"]*"[^>]*>(.*?)</div>"#)
+    RE_MODAL_BODY
         .captures(html)
         .and_then(|captures| captures.get(1))
         .map(|value| strip_tags(value.as_str()))
@@ -545,12 +652,11 @@ pub(crate) fn parse_coupangls_html(html: &str, tracking_number: &str) -> Result<
 
 pub(crate) async fn coupangls_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = spec(AdapterKind::CoupangLs)
-        .url_for(tracking_number)
-        .ok_or_else(|| TrackingError::unsupported("쿠팡로지스틱스 URL이 없습니다"))?;
+    let base = config.endpoint("kr.coupangls", COUPANG_URL);
+    let url = format!("{base}/{}", encode_component(tracking_number));
     let html = http.get_text(url).await?;
     parse_coupangls_html(&html, tracking_number)
 }
@@ -576,6 +682,16 @@ mod tests {
             result.events.last().unwrap().location.as_deref(),
             Some("경기광주오포")
         );
+    }
+
+    #[test]
+    fn cj_empty_events_returns_not_found() {
+        let payload = json!({
+            "parcelResultMap": {"resultList": [{"sendrNm": "x"}]},
+            "parcelDetailResultMap": {"resultList": []}
+        });
+        let err = parse_cj_payload(&payload, "1234567890").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
     }
 
     #[test]
@@ -628,9 +744,8 @@ mod tests {
     }
 
     #[test]
-    fn cvsnet_parse() {
-        let html = r#"<script>var trackingInfo = {"code":0,"carrierName":"CJ대한통운","trackingDetails":[{"transCode":"91","transKind":"배송완료","transTime":"2026-12-15 12:00","transWhere":"서울"}]};
-</script>"#;
+    fn cvsnet_parse_minified_and_multiline() {
+        let html = r#"<script>var trackingInfo={"code":0,"carrierName":"CJ대한통운","trackingDetails":[{"transCode":"91","transKind":"배송완료","transTime":"2026-12-15 12:00","transWhere":"서울"}]};var other={};</script>"#;
         let result = parse_cvsnet_html(html, "1234567890").unwrap();
         assert_eq!(result.status, TrackingStatus::Delivered);
         assert_eq!(result.carrier_name, "CJ대한통운");

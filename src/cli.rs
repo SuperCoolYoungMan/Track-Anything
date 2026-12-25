@@ -25,7 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Track one parcel. Without --carrier, matching carriers race.
+    /// Track one parcel. Without --carrier, format-specific carriers race first.
     Track(TrackArgs),
     /// Scan every format-matching carrier concurrently.
     Scan(ScanArgs),
@@ -71,6 +71,8 @@ struct ScanArgs {
     concurrency: usize,
     #[arg(long, help = "Continue scanning all rounds even after a success")]
     no_stop_on_success: bool,
+    #[arg(long, help = "Include full event histories on every attempt")]
+    verbose: bool,
     #[arg(long, help = "Emit machine-readable JSON")]
     json: bool,
 }
@@ -90,6 +92,10 @@ struct WatchArgs {
         help = "Maximum concurrent carriers per round"
     )]
     concurrency: usize,
+    #[arg(long, help = "Total watch time budget in milliseconds")]
+    max_total_ms: Option<u64>,
+    #[arg(long, help = "Include full event histories on every per-round attempt")]
+    verbose: bool,
     #[arg(long, help = "Emit machine-readable JSON")]
     json: bool,
 }
@@ -142,6 +148,12 @@ pub struct McpArgs {
         env = "TRACK_ANYTHING_HTTP_BIND"
     )]
     pub bind: String,
+    #[arg(
+        long,
+        env = "TRACK_ANYTHING_HTTP_INSECURE",
+        help = "Allow non-loopback HTTP bind without a bearer token"
+    )]
+    pub insecure: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -302,6 +314,7 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                                 interval_ms: args.interval_ms,
                                 concurrency: args.concurrency,
                                 stop_on_success: !args.no_stop_on_success,
+                                verbose: args.verbose || !args.json,
                             },
                         )
                         .await;
@@ -322,25 +335,25 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                                 result.rounds_completed, result.elapsed_ms
                             );
                             for attempt in &result.attempts {
-                                match &attempt.result {
-                                    Some(tracking) => println!(
+                                match (&attempt.status, &attempt.event_count, &attempt.error) {
+                                    (Some(status), Some(count), _) => println!(
                                         "[round {}] {} OK {} ({} events, {} ms)",
                                         attempt.round,
                                         attempt.carrier_id,
-                                        tracking.status,
-                                        tracking.events.len(),
+                                        status,
+                                        count,
                                         attempt.elapsed_ms
                                     ),
-                                    None => println!(
+                                    (_, _, Some(error)) => println!(
                                         "[round {}] {} ERROR {} ({} ms)",
                                         attempt.round,
                                         attempt.carrier_id,
-                                        attempt
-                                            .error
-                                            .as_ref()
-                                            .map(ToString::to_string)
-                                            .unwrap_or_else(|| "unknown error".to_string()),
+                                        error,
                                         attempt.elapsed_ms
+                                    ),
+                                    _ => println!(
+                                        "[round {}] {} UNKNOWN ({} ms)",
+                                        attempt.round, attempt.carrier_id, attempt.elapsed_ms
                                     ),
                                 }
                             }
@@ -369,6 +382,8 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                                 max_rounds: args.max_rounds,
                                 interval_ms: args.interval_ms,
                                 concurrency: args.concurrency,
+                                max_total_ms: args.max_total_ms,
+                                verbose: args.verbose,
                             },
                         )
                         .await;
@@ -384,8 +399,11 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                         Ok(result) => {
                             println!("Tracking number: {}", result.tracking_number);
                             println!(
-                                "Rounds: {}  Delivered: {}  Elapsed: {} ms",
-                                result.rounds_completed, result.delivered, result.elapsed_ms
+                                "Rounds: {}  Delivered: {}  Timed out: {}  Elapsed: {} ms",
+                                result.rounds_completed,
+                                result.delivered,
+                                result.timed_out,
+                                result.elapsed_ms
                             );
                             for scan in &result.scans {
                                 println!(
@@ -393,7 +411,7 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                                     scan.rounds_completed,
                                     scan.attempts
                                         .iter()
-                                        .filter(|attempt| attempt.result.is_some())
+                                        .filter(|attempt| attempt.status.is_some())
                                         .count()
                                 );
                             }
@@ -415,7 +433,13 @@ pub async fn run() -> anyhow::Result<ExitCode> {
                 }
                 Command::TrackMany(args) => {
                     let items = read_batch(&args.input)?;
-                    let results = service.track_many(items).await;
+                    let results = match service.try_track_many(items).await {
+                        Ok(results) => results,
+                        Err(error) => {
+                            print_error(&error, args.json);
+                            return Ok(ExitCode::from(2));
+                        }
+                    };
                     let succeeded = results
                         .iter()
                         .filter(|result| result.result.is_some())
@@ -515,7 +539,13 @@ pub async fn run_mcp(args: McpArgs) -> anyhow::Result<()> {
     let service = TrackingService::from_env()?;
     match args.transport {
         McpTransport::Stdio => mcp::serve_stdio(service).await,
-        McpTransport::Http => mcp::serve_http(service, &args.bind).await,
+        McpTransport::Http => {
+            mcp::serve_http_with_options(
+                service,
+                mcp::HttpServerOptions::from_env(args.bind, args.insecure),
+            )
+            .await
+        }
     }
 }
 
@@ -575,6 +605,8 @@ mod tests {
             "4",
             "--interval-ms",
             "1000",
+            "--max-total-ms",
+            "5000",
             "--carrier",
             "cj",
         ])
@@ -583,6 +615,7 @@ mod tests {
             Command::Watch(args) => {
                 assert_eq!(args.max_rounds, 4);
                 assert_eq!(args.interval_ms, 1000);
+                assert_eq!(args.max_total_ms, Some(5000));
                 assert_eq!(args.carriers, vec!["cj"]);
             }
             _ => panic!("expected watch command"),
@@ -597,9 +630,11 @@ mod tests {
             "http",
             "--bind",
             "0.0.0.0:9000",
+            "--insecure",
         ])
         .unwrap();
         assert!(matches!(cli.args.transport, McpTransport::Http));
         assert_eq!(cli.args.bind, "0.0.0.0:9000");
+        assert!(cli.args.insecure);
     }
 }

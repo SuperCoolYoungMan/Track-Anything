@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
@@ -9,7 +10,7 @@ use tokio::time::sleep;
 
 use crate::carriers::{self, CarrierSpec};
 use crate::config::Config;
-use crate::error::{Result, TrackingError};
+use crate::error::{ErrorCode, Result, TrackingError};
 use crate::http::HttpClient;
 use crate::models::{
     BatchItemResult, Carrier, ScanAttempt, ScanOptions, ScanResult, TrackingItem, TrackingResult,
@@ -35,6 +36,20 @@ pub fn clean_tracking_number(value: impl AsRef<str>) -> String {
         .chars()
         .filter(|character| !character.is_whitespace() && *character != '-')
         .collect()
+}
+
+fn validate_tracking_number(number: &str) -> Result<()> {
+    if number.is_empty() {
+        return Err(TrackingError::invalid_tracking_number(
+            "tracking_number is empty",
+        ));
+    }
+    if !number.is_ascii() {
+        return Err(TrackingError::invalid_tracking_number(
+            "tracking_number must contain only ASCII characters",
+        ));
+    }
+    Ok(())
 }
 
 impl TrackingService {
@@ -72,6 +87,9 @@ impl TrackingService {
 
     pub fn detect(&self, tracking_number: impl AsRef<str>) -> Vec<Carrier> {
         let number = clean_tracking_number(tracking_number);
+        if !number.is_ascii() {
+            return Vec::new();
+        }
         carriers::detect_carriers(&number)
             .into_iter()
             .map(CarrierSpec::to_carrier)
@@ -84,6 +102,7 @@ impl TrackingService {
         carrier_id: &str,
     ) -> Result<Option<String>> {
         let number = clean_tracking_number(tracking_number);
+        validate_tracking_number(&number)?;
         Ok(carriers::find_carrier(carrier_id)?.url_for(&number))
     }
 
@@ -95,14 +114,10 @@ impl TrackingService {
         carrier_id: Option<&str>,
     ) -> Result<TrackingResult> {
         let number = clean_tracking_number(tracking_number);
-        if number.is_empty() {
-            return Err(TrackingError::invalid_tracking_number(
-                "tracking_number is empty",
-            ));
-        }
+        validate_tracking_number(&number)?;
         if let Some(carrier_id) = carrier_id {
             let spec = carriers::find_carrier(carrier_id)?;
-            return self.track_with_spec(spec, &number).await;
+            return self.track_with_spec(spec, &number, false).await;
         }
 
         let candidates = carriers::detect_carriers(&number)
@@ -128,23 +143,20 @@ impl TrackingService {
                 Err(mut group_errors) => errors.append(&mut group_errors),
             }
         }
-        Err(TrackingError::not_found(format!(
-            "all carrier lookups failed: {}",
-            errors.join("; ")
-        )))
+        Err(aggregate_race_errors(&errors))
     }
 
     async fn race_candidates(
         &self,
         tracking_number: &str,
         candidates: Vec<&'static CarrierSpec>,
-    ) -> std::result::Result<TrackingResult, Vec<String>> {
+    ) -> std::result::Result<TrackingResult, Vec<TrackingError>> {
         let mut lookups = futures::stream::FuturesUnordered::new();
         for spec in candidates {
             let service = self.clone();
             let number = tracking_number.to_string();
             lookups.push(async move {
-                let result = service.track_with_spec(spec, &number).await;
+                let result = service.track_with_spec(spec, &number, false).await;
                 (spec, result)
             });
         }
@@ -153,7 +165,14 @@ impl TrackingService {
         while let Some((spec, result)) = lookups.next().await {
             match result {
                 Ok(result) => return Ok(result),
-                Err(error) => errors.push(format!("{}: {error}", spec.id)),
+                Err(error) => {
+                    let error = if error.carrier_id.is_some() {
+                        error
+                    } else {
+                        error.with_carrier(spec.id)
+                    };
+                    errors.push(error);
+                }
             }
         }
         Err(errors)
@@ -167,10 +186,47 @@ impl TrackingService {
         self.track(tracking_number, Some(carrier_id)).await
     }
 
+    async fn fetch_uncached(
+        &self,
+        spec: &'static CarrierSpec,
+        tracking_number: &str,
+    ) -> Result<TrackingResult> {
+        let started = Instant::now();
+        let timeout = self.inner.config.lookup_timeout;
+        let fetch_future =
+            spec.adapter
+                .fetch(spec, &self.inner.http, &self.inner.config, tracking_number);
+        let mut result = match tokio::time::timeout(timeout, fetch_future).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                return Err(if error.carrier_id.is_some() {
+                    error
+                } else {
+                    error.with_carrier(spec.id)
+                });
+            }
+            Err(_) => {
+                return Err(TrackingError::new(
+                    ErrorCode::Timeout,
+                    format!("lookup timed out after {} ms", timeout.as_millis()),
+                )
+                .with_carrier(spec.id)
+                .retryable(true));
+            }
+        };
+        result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        result.cached = false;
+        if result.tracking_url.is_none() {
+            result.tracking_url = spec.url_for(tracking_number);
+        }
+        Ok(result)
+    }
+
     async fn track_with_spec(
         &self,
         spec: &'static CarrierSpec,
         tracking_number: &str,
+        fresh: bool,
     ) -> Result<TrackingResult> {
         if spec.support == crate::CarrierSupport::Api && !spec.matches(tracking_number) {
             return Err(TrackingError::invalid_tracking_number(format!(
@@ -188,30 +244,46 @@ impl TrackingService {
         }
 
         let cache_key = format!("{}:{tracking_number}", spec.id);
-        if let Some(mut cached) = self.inner.cache.get(&cache_key).await {
-            cached.cached = true;
-            return Ok(cached);
+        if fresh || self.inner.config.cache_ttl.is_zero() {
+            let result = self.fetch_uncached(spec, tracking_number).await?;
+            if !self.inner.config.cache_ttl.is_zero() {
+                self.inner.cache.insert(cache_key, result.clone()).await;
+            }
+            return Ok(result);
         }
 
-        let started = Instant::now();
-        let mut result = spec
-            .adapter
-            .fetch(spec, &self.inner.http, &self.inner.config, tracking_number)
-            .await
-            .map_err(|error| {
-                if error.carrier_id.is_some() {
-                    error
-                } else {
-                    error.with_carrier(spec.id)
-                }
-            })?;
-        result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-        result.cached = false;
-        if result.tracking_url.is_none() {
-            result.tracking_url = spec.url_for(tracking_number);
+        // Single-flight cache lookup prevents concurrent cache-miss stampedes.
+        let computed = Arc::new(AtomicBool::new(false));
+        let computed_flag = computed.clone();
+        let service = self.clone();
+        let number = tracking_number.to_string();
+        let outcome = self
+            .inner
+            .cache
+            .try_get_with(cache_key, async move {
+                computed_flag.store(true, Ordering::Release);
+                service.fetch_uncached(spec, &number).await
+            })
+            .await;
+        match outcome {
+            Ok(mut result) => {
+                result.cached = !computed.load(Ordering::Acquire);
+                Ok(result)
+            }
+            Err(error) => Err((*error).clone()),
         }
-        self.inner.cache.insert(cache_key, result.clone()).await;
-        Ok(result)
+    }
+
+    /// Validate batch size against `Config::max_batch_items` before dispatching lookups.
+    pub async fn try_track_many(&self, items: Vec<TrackingItem>) -> Result<Vec<BatchItemResult>> {
+        if items.len() > self.inner.config.max_batch_items {
+            return Err(TrackingError::invalid_tracking_number(format!(
+                "batch size {} exceeds limit {}",
+                items.len(),
+                self.inner.config.max_batch_items
+            )));
+        }
+        Ok(self.track_many(items).await)
     }
 
     /// Track many parcels with bounded concurrency. Results preserve input
@@ -255,13 +327,18 @@ impl TrackingService {
         tracking_number: impl AsRef<str>,
         options: ScanOptions,
     ) -> Result<ScanResult> {
+        self.scan_inner(tracking_number, options, false).await
+    }
+
+    async fn scan_inner(
+        &self,
+        tracking_number: impl AsRef<str>,
+        options: ScanOptions,
+        force_fresh: bool,
+    ) -> Result<ScanResult> {
         let started = Instant::now();
         let number = clean_tracking_number(tracking_number);
-        if number.is_empty() {
-            return Err(TrackingError::invalid_tracking_number(
-                "tracking_number is empty",
-            ));
-        }
+        validate_tracking_number(&number)?;
 
         let candidates = match &options.carriers {
             Some(carrier_ids) if !carrier_ids.is_empty() => carrier_ids
@@ -297,13 +374,14 @@ impl TrackingService {
 
         for round in 1..=rounds {
             rounds_completed = round;
+            let fresh = force_fresh || round > 1;
             let mut lookups = Vec::with_capacity(pending.len());
             for spec in pending.clone() {
                 let service = self.clone();
                 let number = number.clone();
                 lookups.push(async move {
                     let started = Instant::now();
-                    let result = service.track_with_spec(spec, &number).await;
+                    let result = service.track_with_spec(spec, &number, fresh).await;
                     (spec, result, started.elapsed().as_millis() as u64)
                 });
             }
@@ -319,7 +397,10 @@ impl TrackingService {
                         attempts.push(ScanAttempt {
                             round,
                             carrier_id: spec.id.to_string(),
-                            result: Some(result.clone()),
+                            status: Some(result.status),
+                            delivered: Some(result.delivered),
+                            event_count: Some(result.events.len()),
+                            result: options.verbose.then(|| result.clone()),
                             error: None,
                             elapsed_ms,
                         });
@@ -337,6 +418,9 @@ impl TrackingService {
                         attempts.push(ScanAttempt {
                             round,
                             carrier_id: spec.id.to_string(),
+                            status: None,
+                            delivered: None,
+                            event_count: None,
                             result: None,
                             error: Some(error),
                             elapsed_ms,
@@ -393,9 +477,9 @@ impl TrackingService {
         })
     }
 
-    /// Poll every candidate repeatedly until a carrier reports delivery or the
-    /// round budget is exhausted. Unlike `scan`, every round re-queries all
-    /// candidates, making this suitable for long-running delivery watches.
+    /// Poll every candidate repeatedly until a carrier reports delivery, the
+    /// round budget is exhausted, or the total watch time limit elapses.
+    /// Always bypasses cached reads so fresh carrier state is fetched each round.
     pub async fn watch(
         &self,
         tracking_number: impl AsRef<str>,
@@ -403,11 +487,7 @@ impl TrackingService {
     ) -> Result<WatchResult> {
         let started = Instant::now();
         let number = clean_tracking_number(tracking_number);
-        if number.is_empty() {
-            return Err(TrackingError::invalid_tracking_number(
-                "tracking_number is empty",
-            ));
-        }
+        validate_tracking_number(&number)?;
         let candidates = match &options.carriers {
             Some(carrier_ids) if !carrier_ids.is_empty() => carrier_ids
                 .iter()
@@ -437,15 +517,21 @@ impl TrackingService {
             .concurrency
             .clamp(1, self.inner.config.max_concurrency);
         let interval = Duration::from_millis(options.interval_ms).min(Duration::from_secs(3_600));
+        let budget = options
+            .max_total_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.inner.config.max_watch_total_time)
+            .min(self.inner.config.max_watch_total_time);
 
         let mut scans = Vec::new();
         let mut final_result = None;
         let mut delivered = false;
+        let mut timed_out = false;
         let mut rounds_completed = 0;
         for round in 1..=max_rounds {
             rounds_completed = round;
             let scan = self
-                .scan(
+                .scan_inner(
                     &number,
                     ScanOptions {
                         carriers: Some(candidate_ids.clone()),
@@ -453,7 +539,9 @@ impl TrackingService {
                         interval_ms: 0,
                         concurrency,
                         stop_on_success: false,
+                        verbose: options.verbose,
                     },
+                    true,
                 )
                 .await?;
             if let Some(best) = &scan.best {
@@ -467,6 +555,16 @@ impl TrackingService {
                 break;
             }
             if round < max_rounds {
+                let elapsed = started.elapsed();
+                if elapsed >= budget {
+                    timed_out = true;
+                    break;
+                }
+                let remaining = budget - elapsed;
+                if interval > remaining {
+                    timed_out = true;
+                    break;
+                }
                 sleep(interval).await;
             }
         }
@@ -476,11 +574,29 @@ impl TrackingService {
             candidates: candidate_ids,
             rounds_completed,
             delivered,
+            timed_out,
             final_result,
             scans,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+}
+
+fn aggregate_race_errors(errors: &[TrackingError]) -> TrackingError {
+    let summary = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if errors.iter().any(TrackingError::is_retryable) {
+        return TrackingError::upstream(format!("carrier lookups failed transiently: {summary}"));
+    }
+    if !errors.is_empty() && errors.iter().all(TrackingError::is_auth) {
+        return TrackingError::authentication(format!(
+            "all matching carriers require credentials: {summary}"
+        ));
+    }
+    TrackingError::not_found(format!("all carrier lookups failed: {summary}"))
 }
 
 fn select_best(results: &[TrackingResult]) -> Option<&TrackingResult> {
@@ -509,14 +625,28 @@ fn select_best(results: &[TrackingResult]) -> Option<&TrackingResult> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
 
     #[test]
     fn cleans_tracking_numbers() {
         assert_eq!(clean_tracking_number(" 1234-5678 "), "12345678");
         assert_eq!(clean_tracking_number("1Z 1234 5E"), "1Z12345E");
+    }
+
+    #[test]
+    fn detects_non_ascii_safely_without_panic() {
+        let service = TrackingService::new(Config::default()).unwrap();
+        // 18-byte UTF-8 string starting with a 3-byte char used to panic in UPS validator.
+        let tricky = "한123456789012345";
+        assert_eq!(tricky.len(), 18);
+        assert!(service.detect(tricky).is_empty());
+    }
+
+    #[tokio::test]
+    async fn track_rejects_non_ascii() {
+        let service = TrackingService::new(Config::default()).unwrap();
+        let err = service.track("한123456789012345", None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidTrackingNumber);
     }
 
     #[test]
@@ -567,6 +697,24 @@ mod tests {
                 .validator
                 .is_broad()
         );
+        assert!(
+            carriers::find_carrier("cvsnet")
+                .unwrap()
+                .validator
+                .is_broad()
+        );
+        assert!(
+            carriers::find_carrier("coupangls")
+                .unwrap()
+                .validator
+                .is_broad()
+        );
+        assert!(
+            carriers::find_carrier("lotteglobal")
+                .unwrap()
+                .validator
+                .is_broad()
+        );
         assert!(!carriers::find_carrier("ups").unwrap().validator.is_broad());
         assert!(!carriers::find_carrier("cj").unwrap().validator.is_broad());
     }
@@ -578,19 +726,50 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_statuses() {
+    fn normalizes_statuses_including_negatives() {
+        use crate::models::normalize_status;
+        assert_eq!(normalize_status("배달완료"), TrackingStatus::Delivered);
         assert_eq!(
-            crate::models::normalize_status("배달완료"),
-            TrackingStatus::Delivered
-        );
-        assert_eq!(
-            crate::models::normalize_status("Out for Delivery"),
+            normalize_status("Out for Delivery"),
             TrackingStatus::OutForDelivery
         );
+        assert_eq!(normalize_status("상품이동중"), TrackingStatus::InTransit);
         assert_eq!(
-            crate::models::normalize_status("상품이동중"),
+            normalize_status("Customs clearance completed"),
             TrackingStatus::InTransit
         );
+        assert_eq!(
+            normalize_status("Could not be delivered"),
+            TrackingStatus::Exception
+        );
+        assert_eq!(normalize_status("Undelivered"), TrackingStatus::Exception);
+        assert_eq!(
+            normalize_status("Expected to be delivered tomorrow"),
+            TrackingStatus::InTransit
+        );
+        assert_eq!(normalize_status("배달실패"), TrackingStatus::Exception);
+        assert_eq!(normalize_status("배송예정"), TrackingStatus::InTransit);
+    }
+
+    #[test]
+    fn aggregates_race_errors_accurately() {
+        let retryable = aggregate_race_errors(&[
+            TrackingError::not_found("missing").with_carrier("a"),
+            TrackingError::upstream("down").with_carrier("b"),
+        ]);
+        assert_eq!(retryable.code, ErrorCode::Upstream);
+        assert!(retryable.is_retryable());
+
+        let auth_only = aggregate_race_errors(&[
+            TrackingError::authentication("key1").with_carrier("a"),
+            TrackingError::authentication("key2").with_carrier("b"),
+        ]);
+        assert_eq!(auth_only.code, ErrorCode::AuthenticationRequired);
+        assert!(!auth_only.is_retryable());
+
+        let not_found =
+            aggregate_race_errors(&[TrackingError::not_found("missing").with_carrier("a")]);
+        assert_eq!(not_found.code, ErrorCode::NotFound);
     }
 
     #[tokio::test]
@@ -601,7 +780,7 @@ mod tests {
             .track("123456789012", Some("fedex"))
             .await
             .unwrap_err();
-        assert_eq!(error.code, crate::ErrorCode::AuthenticationRequired);
+        assert_eq!(error.code, ErrorCode::AuthenticationRequired);
         assert!(error.message.contains("FEDEX_CLIENT_ID"));
     }
 
@@ -625,6 +804,7 @@ mod tests {
                     interval_ms: 0,
                     concurrency: 1,
                     stop_on_success: false,
+                    verbose: false,
                 },
             )
             .await
@@ -634,7 +814,7 @@ mod tests {
         assert!(result.best.is_none());
         assert_eq!(
             result.attempts[0].error.as_ref().unwrap().code,
-            crate::ErrorCode::AuthenticationRequired
+            ErrorCode::AuthenticationRequired
         );
     }
 
@@ -649,6 +829,8 @@ mod tests {
                     max_rounds: 2,
                     interval_ms: 0,
                     concurrency: 1,
+                    max_total_ms: None,
+                    verbose: false,
                 },
             )
             .await
@@ -665,6 +847,29 @@ mod tests {
         );
         assert!(!result.delivered);
         assert!(result.final_result.is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_oversized_input() {
+        let config = Config {
+            max_batch_items: 1,
+            ..Config::default()
+        };
+        let service = TrackingService::new(config).unwrap();
+        let err = service
+            .try_track_many(vec![
+                TrackingItem {
+                    tracking_number: "1234567890".to_string(),
+                    carrier: Some("cj".to_string()),
+                },
+                TrackingItem {
+                    tracking_number: "1234567891".to_string(),
+                    carrier: Some("cj".to_string()),
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidTrackingNumber);
     }
 
     #[tokio::test]
@@ -686,7 +891,7 @@ mod tests {
         assert!(results.iter().all(|result| result.error.is_some()));
         assert_eq!(
             results[1].error.as_ref().unwrap().code,
-            crate::ErrorCode::InvalidTrackingNumber
+            ErrorCode::InvalidTrackingNumber
         );
     }
 
@@ -730,12 +935,5 @@ mod tests {
         assert_eq!(options.rounds, 1);
         assert_eq!(options.concurrency, 8);
         assert!(options.stop_on_success);
-    }
-
-    #[test]
-    fn cache_key_is_carrier_scoped() {
-        let mut map = HashMap::new();
-        map.insert("kr.cjlogistics:123", 1);
-        assert_eq!(map.get("kr.cjlogistics:123"), Some(&1));
     }
 }

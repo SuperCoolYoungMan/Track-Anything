@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::Value;
 
 use crate::models::{Carrier, CarrierSupport, TrackEvent, TrackingResult, TrackingStatus};
 
@@ -22,10 +25,16 @@ impl Validator {
     /// Broad validators are useful as fallbacks but should not outrank a
     /// carrier-specific format during automatic tracking.
     pub const fn is_broad(self) -> bool {
-        matches!(self, Self::DigitsOnly | Self::AlphaNumeric { .. })
+        matches!(
+            self,
+            Self::DigitsOnly | Self::AlphaNumeric { .. } | Self::DigitsRange { .. }
+        )
     }
 
     pub fn matches(self, value: &str) -> bool {
+        if !value.is_ascii() {
+            return false;
+        }
         match self {
             Self::Any => !value.is_empty(),
             Self::Never => false,
@@ -41,21 +50,17 @@ impl Validator {
                     && (min..=max).contains(&value.len())
             }
             Self::Ems => {
-                value.len() == 13
-                    && value.as_bytes()[..2]
-                        .iter()
-                        .all(|b| b.is_ascii_alphabetic())
-                    && value.as_bytes()[2..11].iter().all(|b| b.is_ascii_digit())
-                    && value.as_bytes()[11..]
-                        .iter()
-                        .all(|b| b.is_ascii_alphabetic())
+                let bytes = value.as_bytes();
+                bytes.len() == 13
+                    && bytes[..2].iter().all(|b| b.is_ascii_alphabetic())
+                    && bytes[2..11].iter().all(|b| b.is_ascii_digit())
+                    && bytes[11..].iter().all(|b| b.is_ascii_alphabetic())
             }
             Self::Ups => {
-                value.len() == 18
-                    && value[..2].eq_ignore_ascii_case("1Z")
-                    && value.as_bytes()[2..]
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric())
+                let bytes = value.as_bytes();
+                bytes.len() == 18
+                    && bytes[..2].eq_ignore_ascii_case(b"1Z")
+                    && bytes[2..].iter().all(|b| b.is_ascii_alphanumeric())
             }
             Self::Lotte => {
                 if value.len() != 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -137,7 +142,7 @@ pub(crate) fn result_from_events(
     }
 }
 
-pub(crate) fn with_raw(mut result: TrackingResult, raw: serde_json::Value) -> TrackingResult {
-    result.raw = Some(raw);
+pub(crate) fn with_raw(mut result: TrackingResult, raw: Value) -> TrackingResult {
+    result.raw = Some(Arc::new(raw));
     result
 }

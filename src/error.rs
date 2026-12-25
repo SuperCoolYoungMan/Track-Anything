@@ -11,6 +11,7 @@ pub enum ErrorCode {
     UnknownCarrier,
     UnsupportedCarrier,
     AuthenticationRequired,
+    Blocked,
     NotFound,
     RateLimited,
     Timeout,
@@ -67,6 +68,10 @@ impl TrackingError {
         Self::new(ErrorCode::AuthenticationRequired, message)
     }
 
+    pub fn blocked(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Blocked, message)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, message)
     }
@@ -85,6 +90,14 @@ impl TrackingError {
 
     pub fn is_retryable(&self) -> bool {
         self.retryable
+    }
+
+    pub fn is_auth(&self) -> bool {
+        self.code == ErrorCode::AuthenticationRequired
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.code == ErrorCode::NotFound
     }
 }
 

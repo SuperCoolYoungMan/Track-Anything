@@ -6,7 +6,7 @@
 
 **Fast, carrier-direct parcel tracking for humans, Rust applications, and MCP agents.**
 
-Track Anything talks to each carrier's own tracking surface instead of requiring an aggregator account. The current release is **1.0.0**.
+Track Anything talks to each carrier's own tracking surface instead of requiring an aggregator account. The current release is **1.1.0**.
 
 - MCP Registry name: `mcp-name: io.github.SuperCoolYoungMan/track-anything`
 
@@ -114,7 +114,7 @@ track-anything-mcp --transport http --bind 127.0.0.1:8000
 # Health check: http://127.0.0.1:8000/healthz
 ```
 
-The default bind address is loopback. Set `TRACK_ANYTHING_HTTP_BEARER_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`. For non-loopback deployments, also use an authenticated TLS reverse proxy and network restrictions.
+The default bind address is loopback. Non-loopback binds refuse to start unless `TRACK_ANYTHING_HTTP_BEARER_TOKEN` is set (or `--insecure` / `TRACK_ANYTHING_HTTP_INSECURE=true` is explicitly passed). Configure `TRACK_ANYTHING_HTTP_ALLOWED_HOSTS` and `TRACK_ANYTHING_HTTP_ALLOWED_ORIGINS` (comma-separated) when placing the server behind a reverse proxy or custom hostname.
 
 ### Tools
 
@@ -184,21 +184,27 @@ async fn main() -> anyhow::Result<()> {
 
 | Environment variable | Default | Meaning |
 |---|---:|---|
-| `TRACK_ANYTHING_TIMEOUT_MS` | `12000` | Total request timeout |
-| `TRACK_ANYTHING_CONNECT_TIMEOUT_MS` | `4000` | Connection timeout |
+| `TRACK_ANYTHING_TIMEOUT_MS` | `12000` | Total request timeout (clamped 100–120000) |
+| `TRACK_ANYTHING_CONNECT_TIMEOUT_MS` | `4000` | Connection timeout (clamped 100–60000) |
+| `TRACK_ANYTHING_LOOKUP_TIMEOUT_MS` | `25000` | Per-lookup deadline across retries/session fetches |
 | `TRACK_ANYTHING_CONCURRENCY` | `16` | Maximum batch/scan concurrency |
 | `TRACK_ANYTHING_PER_HOST_CONCURRENCY` | `2` | Per-carrier-host concurrency |
+| `TRACK_ANYTHING_MAX_BATCH_ITEMS` | `100` | Maximum items per batch request (clamped 1–1000) |
 | `TRACK_ANYTHING_RETRIES` | `2` | Retries for retryable HTTP/network failures |
 | `TRACK_ANYTHING_RETRY_BASE_MS` | `250` | Base retry delay |
 | `TRACK_ANYTHING_CACHE_TTL_SECS` | `30` | Successful-result cache TTL |
 | `TRACK_ANYTHING_CACHE_CAPACITY` | `2048` | Maximum cached results |
 | `TRACK_ANYTHING_MAX_RESPONSE_BYTES` | `5242880` | Response size limit |
-| `TRACK_ANYTHING_MAX_SCAN_ROUNDS` | `5` | Server-side cap for scan rounds |
-| `TRACK_ANYTHING_CIRCUIT_BREAKER_THRESHOLD` | `5` | Consecutive retryable failures before opening a host circuit (`0` disables) |
-| `TRACK_ANYTHING_CIRCUIT_BREAKER_COOLDOWN_SECS` | `30` | Circuit-open cooldown |
+| `TRACK_ANYTHING_MAX_SCAN_ROUNDS` | `5` | Server-side cap for scan/watch rounds |
+| `TRACK_ANYTHING_MAX_WATCH_SECS` | `300` | Server-side cap for total watch polling duration |
+| `TRACK_ANYTHING_CIRCUIT_BREAKER_THRESHOLD` | `5` | Consecutive failed logical requests before opening a host circuit (`0` disables) |
+| `TRACK_ANYTHING_CIRCUIT_BREAKER_COOLDOWN_SECS` | `30` | Circuit-open cooldown before a single half-open probe |
 | `TRACK_ANYTHING_USER_AGENT` | project default | HTTP User-Agent |
 | `TRACK_ANYTHING_HTTP_BIND` | `127.0.0.1:8000` | HTTP MCP bind address |
 | `TRACK_ANYTHING_HTTP_BEARER_TOKEN` | unset | Optional bearer token required by the HTTP MCP endpoint |
+| `TRACK_ANYTHING_HTTP_ALLOWED_HOSTS` | loopback default | Comma-separated allowed `Host` values for HTTP MCP |
+| `TRACK_ANYTHING_HTTP_ALLOWED_ORIGINS` | unset | Comma-separated allowed `Origin` values for HTTP MCP |
+| `TRACK_ANYTHING_HTTP_INSECURE` | `false` | Allow non-loopback HTTP bind without a bearer token |
 
 ## Performance and reliability
 
@@ -227,6 +233,7 @@ The Rust implementation started at **0.0.1** and reached **1.0.0** after the API
 | 0.1.0 | 19 adapters, CLI, MCP stdio/HTTP, scan/batch/retry/cache |
 | 0.2.0 | Circuit breaker, bearer auth, URL-only directory, deterministic scans |
 | 1.0.0 | Stable public API, watch polling, and production-ready release |
+| 1.1.0 | Reliability, security, performance, and MCP schema-portability hardening |
 
 See [CHANGELOG.md](CHANGELOG.md) for details.
 

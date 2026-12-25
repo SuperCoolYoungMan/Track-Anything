@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +45,57 @@ pub fn normalize_status(raw: &str) -> TrackingStatus {
     if text.contains("incomplete") {
         return TrackingStatus::Unknown;
     }
+    // Check explicit non-delivery / failure phrases before matching "delivered".
+    if [
+        "undelivered",
+        "not delivered",
+        "could not be delivered",
+        "unable to deliver",
+        "failed delivery",
+        "delivery failed",
+        "delivery attempt",
+        "attempted delivery",
+        "unsuccessful",
+        "배달실패",
+        "배달 실패",
+        "배송실패",
+        "배송 실패",
+        "미배달",
+        "미배송",
+        "보류",
+        "반송",
+        "취소",
+        "exception",
+        "returned",
+        "cancel",
+        "配達不可",
+        "持戻",
+    ]
+    .iter()
+    .any(|keyword| text.contains(keyword))
+    {
+        return TrackingStatus::Exception;
+    }
+    // Future-tense / estimated delivery messages must not mark a parcel delivered.
+    if [
+        "expected to be delivered",
+        "scheduled to be delivered",
+        "estimated delivery",
+        "to be delivered",
+        "배달예정",
+        "배달 예정",
+        "배송예정",
+        "배송 예정",
+    ]
+    .iter()
+    .any(|keyword| text.contains(keyword))
+    {
+        return TrackingStatus::InTransit;
+    }
+    // "Customs clearance completed" or similar non-delivery completions are in-transit.
+    if text.contains("customs") && text.contains("completed") {
+        return TrackingStatus::InTransit;
+    }
     if [
         "배송완료",
         "배달완료",
@@ -50,7 +103,8 @@ pub fn normalize_status(raw: &str) -> TrackingStatus {
         "배송 완료",
         "配達完了",
         "delivered",
-        "completed",
+        "delivery completed",
+        "delivery complete",
     ]
     .iter()
     .any(|keyword| text.contains(keyword))
@@ -72,12 +126,6 @@ pub fn normalize_status(raw: &str) -> TrackingStatus {
     .any(|keyword| text.contains(keyword))
     {
         return TrackingStatus::OutForDelivery;
-    }
-    if ["보류", "반송", "취소", "exception", "returned", "cancel"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
-    {
-        return TrackingStatus::Exception;
     }
     if [
         "집하",
@@ -198,23 +246,26 @@ pub struct TrackingResult {
     #[serde(default)]
     pub cached: bool,
     #[serde(skip)]
-    pub raw: Option<Value>,
+    pub raw: Option<Arc<Value>>,
 }
 
 impl TrackingResult {
     pub fn to_json_value(&self, include_raw: bool) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         if include_raw && let Some(raw) = &self.raw {
-            value["raw"] = raw.clone();
+            value["raw"] = raw.as_ref().clone();
         }
         value
     }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TrackingItem {
+    /// Tracking number in any common spacing/hyphen format.
     #[serde(alias = "trackingNumber", alias = "number")]
     pub tracking_number: String,
+    /// Optional carrier id or alias.
     #[serde(default, alias = "carrier_id", alias = "carrierId")]
     pub carrier: Option<String>,
 }
@@ -236,6 +287,12 @@ pub struct ScanAttempt {
     pub round: u32,
     pub carrier_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<TrackingStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<TrackingResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::TrackingError>,
@@ -249,6 +306,8 @@ pub struct ScanOptions {
     pub interval_ms: u64,
     pub concurrency: usize,
     pub stop_on_success: bool,
+    /// When false, omit full event histories from non-best attempts to reduce payload size.
+    pub verbose: bool,
 }
 
 impl Default for ScanOptions {
@@ -259,39 +318,9 @@ impl Default for ScanOptions {
             interval_ms: 500,
             concurrency: 8,
             stop_on_success: true,
+            verbose: true,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct WatchOptions {
-    pub carriers: Option<Vec<String>>,
-    pub max_rounds: u32,
-    pub interval_ms: u64,
-    pub concurrency: usize,
-}
-
-impl Default for WatchOptions {
-    fn default() -> Self {
-        Self {
-            carriers: None,
-            max_rounds: 5,
-            interval_ms: 30_000,
-            concurrency: 8,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct WatchResult {
-    pub tracking_number: String,
-    pub candidates: Vec<String>,
-    pub rounds_completed: u32,
-    pub delivered: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub final_result: Option<TrackingResult>,
-    pub scans: Vec<ScanResult>,
-    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -309,4 +338,41 @@ impl ScanResult {
     pub fn succeeded(&self) -> bool {
         self.best.is_some()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchOptions {
+    pub carriers: Option<Vec<String>>,
+    pub max_rounds: u32,
+    pub interval_ms: u64,
+    pub concurrency: usize,
+    pub max_total_ms: Option<u64>,
+    pub verbose: bool,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            carriers: None,
+            max_rounds: 5,
+            interval_ms: 30_000,
+            concurrency: 8,
+            max_total_ms: None,
+            verbose: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WatchResult {
+    pub tracking_number: String,
+    pub candidates: Vec<String>,
+    pub rounds_completed: u32,
+    pub delivered: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_result: Option<TrackingResult>,
+    pub scans: Vec<ScanResult>,
+    pub elapsed_ms: u64,
 }

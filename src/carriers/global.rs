@@ -1,23 +1,71 @@
+use std::sync::LazyLock;
+
 use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::carriers::html::{
-    element_text_by_class, find_table_by_class, parse_tables, strip_tags, tables_in_ancestor_id,
+    element_text_by_selector, find_table_by_class, parse_tables_in_doc, strip_tags,
+    tables_in_ancestor_id,
 };
 use crate::carriers::{AdapterKind, CarrierSpec, result_from_events, spec_for, with_raw};
 use crate::config::Config;
-use crate::error::{Result, TrackingError};
-use crate::http::{HttpClient, HttpRequest, encode_component};
+use crate::error::{ErrorCode, Result, TrackingError};
+use crate::http::{HttpClient, HttpRequest, cookie_header_from_set_cookie, encode_component};
 use crate::models::{TrackEvent, TrackingResult, normalize_status};
 
+const EPOST_EMS_URL: &str = "https://service.epost.go.kr/trace.RetrieveEmsRigiTraceList.comm";
+const LOTTE_GLOBAL_URL: &str = "https://www.lotteglogis.com/home/reservation/global/track_ajax";
+const DHL_API_URL: &str = "https://api-eu.dhl.com/track/shipments";
 const FEDEX_API_BASE: &str = "https://apis.fedex.com";
 const USPS_API_BASE: &str = "https://api.usps.com";
-const UPS_PAGE_URL: &str =
-    "https://www.ups.com/track?track=yes&trackNums={tracking_number}&loc=en_US";
+const UPS_PAGE_URL: &str = "https://www.ups.com/track";
 const UPS_API_URL: &str = "https://webapis.ups.com/track/api/Track/GetStatus?loc=en_US";
 const YAMATO_API_URL: &str = "https://toi.kuronekoyamato.co.jp/cgi-bin/tneko";
+const SAGAWA_URL: &str = "https://k2k.sagawa-exp.co.jp/p/web/okurijosearch.do";
+const CAINIAO_API_URL: &str = "https://global.cainiao.com/global/detail.json";
+const TNT_API_URL: &str = "https://www.tnt.com/api/v3/shipment";
+const UPU_EMS_URL: &str = "https://items.ems.post/api/publicTracking/track";
+
+static SEL_NO_RESULTS: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td.no-results-found").expect("valid selector"));
+static SEL_ERROR_LIST: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("ul.error").expect("valid selector"));
+static SEL_YAMATO_INVOICE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".parts-tracking-invoice-block").expect("valid selector"));
+static SEL_YAMATO_ERROR: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(".parts-tracking-invoice-block .tracking-invoice-block-state.is-urgent-red")
+        .expect("valid selector")
+});
+static SEL_YAMATO_LI: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".parts-tracking-invoice-block li").expect("valid selector"));
+static SEL_ITEM: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".item").expect("valid selector"));
+static SEL_DATE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".date").expect("valid selector"));
+static SEL_NAME: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".name").expect("valid selector"));
+
+static RE_UPS_XSRF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"X-XSRF-TOKEN-ST=([^;]+)").expect("valid regex"));
+static RE_USPS_NUMERIC_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{1,2})/(\d{1,2})/(\d{4}),\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])")
+        .expect("valid regex")
+});
+static RE_USPS_MONTH_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(January|February|March|April|May|June|July|August|September|October|November|December) (\d{1,2}), (\d{4}), (\d{1,2}):(\d{2})\s*([AaPp][Mm])",
+    )
+    .expect("valid regex")
+});
+static RE_SAGAWA_STATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<span[^>]*class="[^"]*state[^"]*"[^>]*>(.*?)</span>"#).expect("valid regex")
+});
+static RE_SAGAWA_DATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d{4})年(\d{2})月(\d{2})日").expect("valid regex"));
+static RE_TIME_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}(?::\d{2})?$").expect("valid regex"));
 
 fn spec(kind: AdapterKind) -> &'static CarrierSpec {
     spec_for(kind).expect("carrier spec must exist for adapter")
@@ -31,33 +79,29 @@ fn string_value(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn regex(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static adapter regex must be valid")
-}
-
 fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn descendant_text(element: &ElementRef<'_>, css: &str) -> String {
-    let selector = Selector::parse(css).expect("static selector must be valid");
+fn descendant_text(element: &ElementRef<'_>, selector: &Selector) -> String {
     element
-        .select(&selector)
+        .select(selector)
         .next()
         .map(|element| clean_text(&element.text().collect::<Vec<_>>().join("")))
         .unwrap_or_default()
 }
 
 pub(crate) fn parse_epost_ems_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
-    let not_found = element_text_by_class(html, "td", "no-results-found");
+    let document = Html::parse_document(html);
+    let not_found = element_text_by_selector(&document, &SEL_NO_RESULTS);
     if !not_found.is_empty() {
         return Err(TrackingError::not_found(not_found));
     }
-    let error = element_text_by_class(html, "ul", "error");
+    let error = element_text_by_selector(&document, &SEL_ERROR_LIST);
     if !error.is_empty() {
         return Err(TrackingError::upstream(error));
     }
-    let tables = parse_tables(html);
+    let tables = parse_tables_in_doc(&document);
     let table = find_table_by_class(&tables, "detail_off").or_else(|| {
         tables
             .iter()
@@ -96,11 +140,12 @@ pub(crate) fn parse_epost_ems_html(html: &str, tracking_number: &str) -> Result<
 
 pub(crate) async fn epost_ems_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let base = config.endpoint("kr.epost.ems", EPOST_EMS_URL);
     let url = format!(
-        "https://service.epost.go.kr/trace.RetrieveEmsRigiTraceList.comm?POST_CODE={}&displayHeader=N",
+        "{base}?POST_CODE={}&displayHeader=N",
         encode_component(tracking_number)
     );
     let html = http.get_text(url).await?;
@@ -168,14 +213,12 @@ pub(crate) fn parse_lotte_global_payload(
 
 pub(crate) async fn lotte_global_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let url = config.endpoint("kr.lotte.global", LOTTE_GLOBAL_URL);
     let payload: Value = http
-        .post_form_json(
-            "https://www.lotteglogis.com/home/reservation/global/track_ajax",
-            [("inv_no", tracking_number)],
-        )
+        .post_form_json(url, [("inv_no", tracking_number)])
         .await?;
     parse_lotte_global_payload(&payload, tracking_number)
 }
@@ -230,6 +273,9 @@ pub(crate) fn parse_dhl_payload(payload: &Value, tracking_number: &str) -> Resul
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(|status| normalize_status(status).is_delivered());
+    if events.is_empty() && !delivered_hint {
+        return Err(TrackingError::not_found("DHL 조회 결과가 없습니다"));
+    }
     let result = result_from_events(
         spec(AdapterKind::Dhl),
         tracking_number,
@@ -245,8 +291,11 @@ pub(crate) async fn dhl_fetch(
     tracking_number: &str,
 ) -> Result<TrackingResult> {
     let api_key = config.credentials.dhl_api_key.as_deref().ok_or_else(|| {
-        TrackingError::authentication("DHL_API_KEY가 필요해. developer.dhl에서 발급받아 설정해줘.")
+        TrackingError::authentication(
+            "DHL_API_KEY가 필요합니다. developer.dhl에서 발급받아 설정해 주세요.",
+        )
     })?;
+    let base = config.endpoint("de.dhl", DHL_API_URL);
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("trackingNumber", tracking_number)
         .append_pair("language", "en")
@@ -255,9 +304,10 @@ pub(crate) async fn dhl_fetch(
         .finish();
     let response = http
         .request(
-            HttpRequest::get(format!("https://api-eu.dhl.com/track/shipments?{query}"))
+            HttpRequest::get(format!("{base}?{query}"))
                 .header("DHL-API-Key", api_key)
-                .header("Accept", "application/json"),
+                .header("Accept", "application/json")
+                .with_credentials(),
         )
         .await?;
     let payload: Value = response.json()?;
@@ -352,7 +402,7 @@ pub(crate) async fn fedex_fetch(
         .as_deref()
         .ok_or_else(|| {
             TrackingError::authentication(
-                "FEDEX_CLIENT_ID와 FEDEX_CLIENT_SECRET이 필요해. FedEx 개발자 콘솔에서 발급받아 설정해줘.",
+                "FEDEX_CLIENT_ID와 FEDEX_CLIENT_SECRET이 필요합니다. FedEx 개발자 콘솔에서 발급받아 설정해 주세요.",
             )
         })?;
     let client_secret = config
@@ -361,36 +411,50 @@ pub(crate) async fn fedex_fetch(
         .as_deref()
         .ok_or_else(|| {
             TrackingError::authentication(
-                "FEDEX_CLIENT_ID와 FEDEX_CLIENT_SECRET이 필요해. FedEx 개발자 콘솔에서 발급받아 설정해줘.",
+                "FEDEX_CLIENT_ID와 FEDEX_CLIENT_SECRET이 필요합니다. FedEx 개발자 콘솔에서 발급받아 설정해 주세요.",
             )
         })?;
-    let token = http
-        .oauth_token(
-            format!("fedex:{client_id}"),
-            format!("{FEDEX_API_BASE}/oauth/token"),
-            vec![
-                ("grant_type".into(), "client_credentials".into()),
-                ("client_id".into(), client_id.into()),
-                ("client_secret".into(), client_secret.into()),
-            ],
-        )
-        .await?;
-    let response = http
-        .request(
-            HttpRequest::post_json(
-                format!("{FEDEX_API_BASE}/track/v1/trackingnumbers"),
-                json!({
-                    "includeDetailedScans": true,
-                    "trackingInfo": [
-                        {"trackingNumberInfo": {"trackingNumber": tracking_number}}
-                    ]
-                }),
+    let base = config.endpoint("us.fedex", FEDEX_API_BASE);
+    let cache_key = format!("fedex:{base}:{client_id}");
+    let body = json!({
+        "includeDetailedScans": true,
+        "trackingInfo": [
+            {"trackingNumberInfo": {"trackingNumber": tracking_number}}
+        ]
+    });
+
+    for attempt in 0..2 {
+        let token = http
+            .oauth_token(
+                cache_key.clone(),
+                format!("{base}/oauth/token"),
+                vec![
+                    ("grant_type".into(), "client_credentials".into()),
+                    ("client_id".into(), client_id.into()),
+                    ("client_secret".into(), client_secret.into()),
+                ],
             )
-            .bearer(&token),
-        )
-        .await?;
-    let payload: Value = response.json()?;
-    parse_fedex_payload(&payload, tracking_number)
+            .await?;
+        let response = http
+            .request(
+                HttpRequest::post_json(format!("{base}/track/v1/trackingnumbers"), body.clone())
+                    .bearer(&token),
+            )
+            .await;
+        match response {
+            Ok(response) => {
+                let payload: Value = response.json()?;
+                return parse_fedex_payload(&payload, tracking_number);
+            }
+            Err(error) if attempt == 0 && error.code == ErrorCode::AuthenticationRequired => {
+                http.invalidate_oauth_token(&cache_key);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(TrackingError::authentication(
+        "FedEx OAuth 토큰을 갱신했지만 인증에 실패했습니다.",
+    ))
 }
 
 fn format_ups_time(date: Option<&Value>, time: Option<&Value>) -> Option<String> {
@@ -487,27 +551,36 @@ pub(crate) fn parse_ups_payload(payload: &Value, tracking_number: &str) -> Resul
 
 pub(crate) async fn ups_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let page_url = UPS_PAGE_URL.replace("{tracking_number}", &encode_component(tracking_number));
+    let page_base = config.endpoint("us.ups.page", UPS_PAGE_URL);
+    let api_url = config.endpoint("us.ups.api", UPS_API_URL);
+    let page_url = format!(
+        "{page_base}?track=yes&trackNums={}&loc=en_US",
+        encode_component(tracking_number)
+    );
     let page = http.get(page_url).await?;
+    let cookie = cookie_header_from_set_cookie(&page.headers);
     let mut xsrf = None;
     for value in page.headers.get_all("set-cookie") {
         if let Ok(value) = value.to_str()
-            && let Some(captures) = regex(r"X-XSRF-TOKEN-ST=([^;]+)").captures(value)
+            && let Some(captures) = RE_UPS_XSRF.captures(value)
         {
             xsrf = captures.get(1).map(|value| value.as_str().to_string());
             break;
         }
     }
     let mut request = HttpRequest::post_json(
-        UPS_API_URL,
+        api_url,
         json!({"Locale": "en_US", "TrackingNumber": [tracking_number]}),
     )
     .header("Accept", "application/json")
     .header("Content-Type", "application/json")
     .header("Origin", "https://www.ups.com");
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
     if let Some(xsrf) = xsrf {
         request = request.header("X-Xsrf-Token", xsrf);
     }
@@ -539,9 +612,7 @@ fn hour24(hour: u32, ampm: &str) -> u32 {
 }
 
 fn extract_usps_time(text: &str) -> Option<String> {
-    if let Some(captures) =
-        regex(r"(\d{1,2})/(\d{1,2})/(\d{4}),\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])").captures(text)
-    {
+    if let Some(captures) = RE_USPS_NUMERIC_TIME.captures(text) {
         let month = captures[1].parse::<u32>().ok()?;
         let day = captures[2].parse::<u32>().ok()?;
         let year = captures[3].parse::<u32>().ok()?;
@@ -566,10 +637,7 @@ fn extract_usps_time(text: &str) -> Option<String> {
         "November",
         "December",
     ];
-    let captures = regex(
-        r"(January|February|March|April|May|June|July|August|September|October|November|December) (\d{1,2}), (\d{4}), (\d{1,2}):(\d{2})\s*([AaPp][Mm])",
-    )
-    .captures(text)?;
+    let captures = RE_USPS_MONTH_TIME.captures(text)?;
     let month = months.iter().position(|month| *month == &captures[1])? + 1;
     let day = captures[2].parse::<u32>().ok()?;
     let year = captures[3].parse::<u32>().ok()?;
@@ -638,7 +706,7 @@ pub(crate) async fn usps_fetch(
         .as_deref()
         .ok_or_else(|| {
             TrackingError::authentication(
-                "USPS_CLIENT_ID와 USPS_CLIENT_SECRET이 필요해. USPS 개발자 콘솔에서 발급받아 설정해줘.",
+                "USPS_CLIENT_ID와 USPS_CLIENT_SECRET이 필요합니다. USPS 개발자 콘솔에서 발급받아 설정해 주세요.",
             )
         })?;
     let client_secret = config
@@ -647,57 +715,63 @@ pub(crate) async fn usps_fetch(
         .as_deref()
         .ok_or_else(|| {
             TrackingError::authentication(
-                "USPS_CLIENT_ID와 USPS_CLIENT_SECRET이 필요해. USPS 개발자 콘솔에서 발급받아 설정해줘.",
+                "USPS_CLIENT_ID와 USPS_CLIENT_SECRET이 필요합니다. USPS 개발자 콘솔에서 발급받아 설정해 주세요.",
             )
         })?;
-    let token = http
-        .oauth_token(
-            format!("usps:{client_id}"),
-            format!("{USPS_API_BASE}/oauth2/v3/token"),
-            vec![
-                ("grant_type".into(), "client_credentials".into()),
-                ("client_id".into(), client_id.into()),
-                ("client_secret".into(), client_secret.into()),
-            ],
-        )
-        .await?;
-    let response = http
-        .request(
-            HttpRequest::get(format!(
-                "{USPS_API_BASE}/tracking/v3/tracking/{}?expand=SUMMARY",
-                encode_component(tracking_number)
-            ))
-            .bearer(&token),
-        )
-        .await?;
-    let payload: Value = response.json()?;
-    parse_usps_payload(&payload, tracking_number)
+    let base = config.endpoint("us.usps", USPS_API_BASE);
+    let cache_key = format!("usps:{base}:{client_id}");
+    let tracking_url = format!(
+        "{base}/tracking/v3/tracking/{}?expand=SUMMARY",
+        encode_component(tracking_number)
+    );
+
+    for attempt in 0..2 {
+        let token = http
+            .oauth_token(
+                cache_key.clone(),
+                format!("{base}/oauth2/v3/token"),
+                vec![
+                    ("grant_type".into(), "client_credentials".into()),
+                    ("client_id".into(), client_id.into()),
+                    ("client_secret".into(), client_secret.into()),
+                ],
+            )
+            .await?;
+        let response = http
+            .request(HttpRequest::get(&tracking_url).bearer(&token))
+            .await;
+        match response {
+            Ok(response) => {
+                let payload: Value = response.json()?;
+                return parse_usps_payload(&payload, tracking_number);
+            }
+            Err(error) if attempt == 0 && error.code == ErrorCode::AuthenticationRequired => {
+                http.invalidate_oauth_token(&cache_key);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(TrackingError::authentication(
+        "USPS OAuth 토큰을 갱신했지만 인증에 실패했습니다.",
+    ))
 }
 
 pub(crate) fn parse_yamato_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
     let document = Html::parse_document(html);
-    let invoice_selector =
-        Selector::parse(".parts-tracking-invoice-block").expect("valid selector");
-    if document.select(&invoice_selector).next().is_none() {
+    if document.select(&SEL_YAMATO_INVOICE).next().is_none() {
         return Err(TrackingError::not_found("야마토운수 조회 결과가 없습니다"));
     }
-    let error_selector = Selector::parse(
-        ".parts-tracking-invoice-block .tracking-invoice-block-state.is-urgent-red",
-    )
-    .expect("valid selector");
-    if let Some(error) = document.select(&error_selector).next() {
+    if let Some(error) = document.select(&SEL_YAMATO_ERROR).next() {
         let text = clean_text(&error.text().collect::<Vec<_>>().join(""));
         if !text.is_empty() {
             return Err(TrackingError::not_found(text));
         }
     }
-    let detail_selector =
-        Selector::parse(".parts-tracking-invoice-block li").expect("valid selector");
     let mut events = Vec::new();
-    for item in document.select(&detail_selector) {
-        let status = descendant_text(&item, ".item");
-        let date = descendant_text(&item, ".date");
-        let location = descendant_text(&item, ".name");
+    for item in document.select(&SEL_YAMATO_LI) {
+        let status = descendant_text(&item, &SEL_ITEM);
+        let date = descendant_text(&item, &SEL_DATE);
+        let location = descendant_text(&item, &SEL_NAME);
         if status.is_empty() && date.is_empty() && location.is_empty() {
             continue;
         }
@@ -733,20 +807,18 @@ pub(crate) fn parse_yamato_html(html: &str, tracking_number: &str) -> Result<Tra
 
 pub(crate) async fn yamato_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let url = config.endpoint("jp.yamato", YAMATO_API_URL);
     let html = http
-        .post_form_text(
-            YAMATO_API_URL,
-            [("category", "0"), ("number01", tracking_number)],
-        )
+        .post_form_text(url, [("category", "0"), ("number01", tracking_number)])
         .await?;
     parse_yamato_html(&html, tracking_number)
 }
 
 fn sagawa_state_text(html: &str) -> String {
-    regex(r#"(?s)<span[^>]*class="[^"]*state[^"]*"[^>]*>(.*?)</span>"#)
+    RE_SAGAWA_STATE
         .captures(html)
         .and_then(|captures| captures.get(1))
         .map(|value| strip_tags(value.as_str()))
@@ -754,7 +826,8 @@ fn sagawa_state_text(html: &str) -> String {
 }
 
 pub(crate) fn parse_sagawa_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
-    let tables = parse_tables(html);
+    let document = Html::parse_document(html);
+    let tables = parse_tables_in_doc(&document);
     if sagawa_state_text(html) == "該当なし" {
         let message = crate::carriers::html::find_table(&tables, "list1")
             .filter(|table| table.rows.len() >= 2)
@@ -785,10 +858,9 @@ pub(crate) fn parse_sagawa_html(html: &str, tracking_number: &str) -> Result<Tra
         .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    let start_date = regex(r"(\d{4})年(\d{2})月(\d{2})日")
+    let start_date = RE_SAGAWA_DATE
         .captures(&flat_info)
         .map(|captures| format!("{}-{}-{}", &captures[1], &captures[2], &captures[3]));
-    let time_only = regex(r"^\d{1,2}:\d{2}(?::\d{2})?$");
     let mut events = Vec::new();
     for row in scoped[1].rows.iter().skip(1) {
         if row.len() < 3 {
@@ -797,12 +869,10 @@ pub(crate) fn parse_sagawa_html(html: &str, tracking_number: &str) -> Result<Tra
         let status = row[0].clone();
         let time = row[1].clone();
         let location = row[2].clone();
-        let time = if let Some(start_date) = &start_date {
-            if time_only.is_match(&time) {
-                format!("{start_date} {time}")
-            } else {
-                time
-            }
+        let time = if let Some(start_date) = &start_date
+            && RE_TIME_ONLY.is_match(&time)
+        {
+            format!("{start_date} {time}")
         } else {
             time
         };
@@ -830,12 +900,11 @@ pub(crate) fn parse_sagawa_html(html: &str, tracking_number: &str) -> Result<Tra
 
 pub(crate) async fn sagawa_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
-    let url = spec(AdapterKind::Sagawa)
-        .url_for(tracking_number)
-        .ok_or_else(|| TrackingError::unsupported("사가와 급편 URL이 없습니다"))?;
+    let base = config.endpoint("jp.sagawa", SAGAWA_URL);
+    let url = format!("{base}?okurijoNo={}", encode_component(tracking_number));
     let html = http.get_text(url).await?;
     parse_sagawa_html(&html, tracking_number)
 }
@@ -903,11 +972,12 @@ pub(crate) fn parse_cainiao_payload(
 
 pub(crate) async fn cainiao_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let base = config.endpoint("cn.cainiao.global", CAINIAO_API_URL);
     let url = format!(
-        "https://global.cainiao.com/global/detail.json?mailNos={}&lang=en-US&language=en-US",
+        "{base}?mailNos={}&lang=en-US&language=en-US",
         encode_component(tracking_number)
     );
     let payload: Value = http.get_json(url).await?;
@@ -965,11 +1035,12 @@ pub(crate) fn parse_tnt_payload(payload: &Value, tracking_number: &str) -> Resul
 
 pub(crate) async fn tnt_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let base = config.endpoint("nl.tnt", TNT_API_URL);
     let url = format!(
-        "https://www.tnt.com/api/v3/shipment?con={}&locale=en_GB&searchType=CON&channel=OPENTRACK",
+        "{base}?con={}&locale=en_GB&searchType=CON&channel=OPENTRACK",
         encode_component(tracking_number)
     );
     let payload: Value = http.get_json(url).await?;
@@ -977,15 +1048,16 @@ pub(crate) async fn tnt_fetch(
 }
 
 pub(crate) fn parse_upu_ems_html(html: &str, tracking_number: &str) -> Result<TrackingResult> {
-    let not_found = element_text_by_class(html, "td", "no-results-found");
+    let document = Html::parse_document(html);
+    let not_found = element_text_by_selector(&document, &SEL_NO_RESULTS);
     if !not_found.is_empty() {
         return Err(TrackingError::not_found(not_found));
     }
-    let error = element_text_by_class(html, "ul", "error");
+    let error = element_text_by_selector(&document, &SEL_ERROR_LIST);
     if !error.is_empty() {
         return Err(TrackingError::upstream(error));
     }
-    let tables = parse_tables(html);
+    let tables = parse_tables_in_doc(&document);
     let mut best: Option<(&crate::carriers::html::Table, usize)> = None;
     for table in &tables {
         let count = table.rows.iter().filter(|row| row.len() >= 3).count();
@@ -1021,11 +1093,12 @@ pub(crate) fn parse_upu_ems_html(html: &str, tracking_number: &str) -> Result<Tr
 
 pub(crate) async fn upu_ems_fetch(
     http: &HttpClient,
-    _config: &Config,
+    config: &Config,
     tracking_number: &str,
 ) -> Result<TrackingResult> {
+    let base = config.endpoint("un.upu.ems", UPU_EMS_URL);
     let url = format!(
-        "https://items.ems.post/api/publicTracking/track?language=EN&itemId={}",
+        "{base}?language=EN&itemId={}",
         encode_component(tracking_number)
     );
     let html = http.get_text(url).await?;
@@ -1050,6 +1123,13 @@ mod tests {
         assert_eq!(result.status, TrackingStatus::Delivered);
         assert_eq!(result.events[0].location.as_deref(), Some("Busan"));
         assert_eq!(result.events[1].location.as_deref(), Some("Seoul"));
+    }
+
+    #[test]
+    fn dhl_empty_without_delivered_returns_not_found() {
+        let payload = json!({"shipments": [{"status": "transit", "events": []}]});
+        let err = parse_dhl_payload(&payload, "1234567890").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
     }
 
     #[test]

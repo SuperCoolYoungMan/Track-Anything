@@ -1,104 +1,121 @@
-use std::net::TcpListener;
-use std::process::Stdio;
 use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::transport::StreamableHttpClientTransport;
-use tokio::process::Command;
-use tokio::time::sleep;
+use tokio::net::TcpListener;
+use track_anything::mcp::{HttpServerOptions, serve_http_with_listener, serve_http_with_options};
+use track_anything::{Config, TrackingService};
 
-fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+async fn spawn_http(options: HttpServerOptions) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr.to_string()
+    let service = TrackingService::new(Config::default()).unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = serve_http_with_listener(service, listener, options).await;
+    });
+    (format!("http://{addr}"), handle)
 }
 
 #[tokio::test]
 async fn streamable_http_server_serves_mcp() -> anyhow::Result<()> {
-    let addr = free_addr();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_track-anything-mcp"));
-    child
-        .args(["--transport", "http", "--bind", &addr])
-        .env("RUST_LOG", "error")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = child.spawn()?;
+    let (base, handle) = spawn_http(HttpServerOptions {
+        bind: "127.0.0.1:0".into(),
+        bearer_token: None,
+        allowed_hosts: Vec::new(),
+        allowed_origins: Vec::new(),
+        insecure: false,
+    })
+    .await;
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_millis(300))
-        .build()?;
-    let health_url = format!("http://{addr}/healthz");
-    let mut healthy = false;
-    for _ in 0..50 {
-        if let Ok(response) = http.get(&health_url).send().await
-            && response.status().is_success()
-        {
-            healthy = true;
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert!(healthy, "HTTP server did not become healthy");
-
-    let transport = StreamableHttpClientTransport::from_uri(format!("http://{addr}/mcp"));
+    let transport = StreamableHttpClientTransport::from_uri(format!("{base}/mcp"));
     let client = tokio::time::timeout(Duration::from_secs(10), ().serve(transport)).await??;
+    assert_eq!(
+        client
+            .peer_info()
+            .unwrap()
+            .server_info
+            .as_ref()
+            .unwrap()
+            .name,
+        "track-anything"
+    );
     let tools = tokio::time::timeout(Duration::from_secs(5), client.list_all_tools()).await??;
     assert!(tools.iter().any(|tool| tool.name == "scan_parcels"));
+    assert!(tools.iter().any(|tool| tool.name == "watch_parcel"));
     client.cancel().await?;
-    child.kill().await?;
+    handle.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn bearer_token_protects_mcp_endpoint() -> anyhow::Result<()> {
-    let addr = free_addr();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_track-anything-mcp"));
-    child
-        .args(["--transport", "http", "--bind", &addr])
-        .env("RUST_LOG", "error")
-        .env("TRACK_ANYTHING_HTTP_BEARER_TOKEN", "test-secret")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = child.spawn()?;
+    let (base, handle) = spawn_http(HttpServerOptions {
+        bind: "127.0.0.1:0".into(),
+        bearer_token: Some("test-secret".into()),
+        allowed_hosts: Vec::new(),
+        allowed_origins: Vec::new(),
+        insecure: false,
+    })
+    .await;
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .build()?;
-    let health_url = format!("http://{addr}/healthz");
-    let mut healthy = false;
-    for _ in 0..50 {
-        if let Ok(response) = http.get(&health_url).send().await
-            && response.status().is_success()
-        {
-            healthy = true;
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert!(healthy, "HTTP server did not become healthy");
-
-    let mcp_url = format!("http://{addr}/mcp");
+    let mcp_url = format!("{base}/mcp");
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-    let unauthorized = http
+
+    let missing = http
         .post(&mcp_url)
         .header("content-type", "application/json")
         .body(body)
         .send()
         .await?;
-    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
 
+    let wrong = http
+        .post(&mcp_url)
+        .header("content-type", "application/json")
+        .bearer_auth("wrong-secret")
+        .body(body)
+        .send()
+        .await?;
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Scheme matching is case-insensitive.
     let authorized = http
         .post(&mcp_url)
         .header("content-type", "application/json")
-        .bearer_auth("test-secret")
+        .header("authorization", "bearer test-secret")
         .body(body)
         .send()
         .await?;
     assert_ne!(authorized.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    child.kill().await?;
+    handle.abort();
     Ok(())
+}
+
+#[tokio::test]
+async fn refuses_non_loopback_bind_without_token() {
+    let service = TrackingService::new(Config::default()).unwrap();
+    let err = serve_http_with_options(
+        service,
+        HttpServerOptions {
+            bind: "0.0.0.0:0".into(),
+            bearer_token: None,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            insecure: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("non-loopback"));
 }

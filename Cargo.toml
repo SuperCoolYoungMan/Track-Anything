@@ -1,6 +1,6 @@
 [package]
 name = "track-anything"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast, carrier-direct parcel tracking for CLI, Rust, and MCP agents"
@@ -42,13 +42,13 @@ clap = { version = "4", features = ["derive", "env"] }
 encoding_rs = "0.8"
 fastrand = "2"
 futures = "0.3"
+httpdate = "1"
 moka = { version = "0.12", features = ["future"] }
 percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "brotli",
     "charset",
-    "cookies",
     "form",
     "gzip",
     "http2",
@@ -56,7 +56,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
     "system-proxy",
 ] }
-rmcp = { version = "3.15", default-features = false, features = [
+rmcp = { version = "3.17", default-features = false, features = [
     "client",
     "macros",
     "schemars",
@@ -81,6 +81,8 @@ url = "2"
 [dev-dependencies]
 assert_cmd = "2"
 criterion = { version = "0.5", features = ["async_tokio"] }
+tokio = { version = "1", features = ["test-util"] }
+wiremock = "0.6"
 
 [[bench]]
 name = "detection"
